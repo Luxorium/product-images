@@ -100,9 +100,20 @@ pub(crate) fn regular_file(path: &Path) -> Result<bool> {
     }
 }
 
+/// Closing the file alone can leave an exclusive lock held by a duplicated
+/// descriptor, for example while another thread is starting a child process.
+pub(crate) struct BatchLock(File);
+
+impl Drop for BatchLock {
+    fn drop(&mut self) {
+        // Close still releases the handle if the OS rejects an explicit unlock.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Review, recovery and resume must all use the same lock. A copied batch
 /// may lack the hidden file. Recreate it exclusively; never truncate anything.
-pub(crate) fn lock(folder: &Path) -> Result<File> {
+pub(crate) fn lock(folder: &Path) -> Result<BatchLock> {
     let path = folder.join(".lock");
     let guard = if regular_file(&path)? {
         File::open(&path).context("Cannot open the batch lock")?
@@ -112,10 +123,42 @@ pub(crate) fn lock(folder: &Path) -> Result<File> {
         )?
     };
     ensure!(guard.metadata()?.len() == 0, "Invalid batch lock");
-    guard
-        .try_lock()
-        .context("Another window or process is using this batch")?;
-    Ok(guard)
+    // Allow a short handoff between operations. Never wait indefinitely on
+    // the UI thread or proceed without actually acquiring the exclusive lock.
+    let mut delays = [1, 2, 4, 8, 16].into_iter();
+    loop {
+        match guard.try_lock() {
+            Ok(()) => return Ok(BatchLock(guard)),
+            Err(fs::TryLockError::WouldBlock) => match delays.next() {
+                Some(ms) => thread::sleep(Duration::from_millis(ms)),
+                None => bail!(
+                    "Another window or process is using this batch. Try again when it finishes."
+                ),
+            },
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(e).context("Cannot lock the batch folder");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+
+    #[test]
+    fn a_duplicated_handle_does_not_extend_a_completed_operation() {
+        let folder = tempfile::tempdir().unwrap();
+        let first = lock(folder.path()).unwrap();
+        let duplicate = first.0.try_clone().unwrap();
+        assert!(lock(folder.path()).is_err());
+        drop(first);
+        let next = lock(folder.path()).unwrap();
+        drop(duplicate);
+        assert!(lock(folder.path()).is_err());
+        drop(next);
+        assert!(lock(folder.path()).is_ok());
+    }
 }
 
 #[derive(Debug, Clone, Default)]

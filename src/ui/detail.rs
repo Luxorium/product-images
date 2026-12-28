@@ -798,7 +798,25 @@ impl App {
                             });
                     }
                     ui.add_enabled_ui(interactive, |ui| {
+                        let count = self.rows[n].item.input.listing_count();
+                        let dimensions = self.rows[n].geometry().map(|g| {
+                            muted(format!(
+                                "{} × {}  →  {} × {}   ({:.2}×)",
+                                g.trimmed[0], g.trimmed[1], g.subject[0], g.subject[1], g.scale
+                            ))
+                        });
+                        let mut inline = dimensions;
+                        let wide = 790. + if count > 0 { 150. } else { 0. }
+                            + if self.rows[n].edited() { 165. } else { 0. };
+                        if ui.available_width() < wide {
+                            if let Some(info) = inline.take() {
+                                ui.label(info);
+                            }
+                            ui.spacing_mut().button_padding.x = 7.;
+                            ui.spacing_mut().item_spacing.x = 6.;
+                        }
                         ui.horizontal_wrapped(|ui| {
+                            ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
                             if ui.add_enabled_ui(!self.busy(), |ui| button(ui, RESTORE, "Edit mask"))
                                 .inner.clicked() {
                                 self.edit_mask(n);
@@ -814,13 +832,9 @@ impl App {
                             {
                                 self.error = Some(e.to_string());
                             }
-                            if let Some(g) = self.rows[n].geometry() {
-                                ui.label(muted(format!(
-                                    "{} × {}  →  {} × {}   ({:.2}×)",
-                                    g.trimmed[0], g.trimmed[1], g.subject[0], g.subject[1], g.scale
-                                )));
+                            if let Some(info) = inline {
+                                ui.label(info);
                             }
-                            let count = self.rows[n].item.input.listing_count();
                             if count > 0 {
                                 let label = if count == 1 { "Listing".to_owned() } else { format!("{count} listings") };
                                 if button(ui, SHOP, &label).on_hover_text("View the products using this photo").clicked() {
