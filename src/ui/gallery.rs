@@ -22,21 +22,25 @@ pub(super) struct Selection {
     anchor: Option<usize>,
 }
 
+// Span the filtered order only. A missing anchor starts a new selection.
+fn selection_range(rows: &[usize], anchor: Option<usize>, index: usize) -> &[usize] {
+    let Some(end) = rows.iter().position(|&n| n == index) else {
+        return &[];
+    };
+    let start = anchor
+        .and_then(|a| rows.iter().position(|&i| i == a))
+        .unwrap_or(end);
+    &rows[start.min(end)..=start.max(end)]
+}
+
 impl Selection {
-    // The order is the filtered gallery order. Shift must never reach a hidden row.
     fn toggle(&mut self, index: usize, shift: bool, eligible: &[usize]) {
-        let Some(end) = eligible.iter().position(|&n| n == index) else {
+        let range = selection_range(eligible, if shift { self.anchor } else { None }, index);
+        if range.is_empty() {
             return;
-        };
-        let start = if shift {
-            self.anchor
-                .and_then(|a| eligible.iter().position(|&i| i == a))
-                .unwrap_or(end)
-        } else {
-            end
-        };
+        }
         let add = !self.rows.contains(&index);
-        for &i in &eligible[start.min(end)..=start.max(end)] {
+        for &i in range {
             if add {
                 self.rows.insert(i);
             } else {
@@ -50,7 +54,16 @@ impl Selection {
 
 #[cfg(test)]
 mod selection_tests {
-    use super::Selection;
+    use super::{Selection, selection_range};
+    #[test]
+    fn catalog_range_respects_filter_order_and_hidden_anchors() {
+        let visible = [35, 2, 9, 6, 8, 10];
+        assert_eq!(selection_range(&visible, Some(8), 2), [2, 9, 6, 8]);
+        assert_eq!(selection_range(&visible, Some(2), 8), [2, 9, 6, 8]);
+        assert_eq!(selection_range(&visible, Some(3), 8), [8]);
+        assert_eq!(selection_range(&visible, None, 6), [6]);
+        assert!(selection_range(&visible, Some(2), 5).is_empty());
+    }
     #[test]
     fn shift_selection_only_spans_matching_pending_rows() {
         let mut group = Selection::default();
@@ -210,6 +223,7 @@ impl App {
         }
         self.settings_strip(ui);
         ui.add_space(6.);
+        let prior = (self.filter, self.gallery_scope, self.search.clone());
         let mut counts = [0; 3];
         for p in &self.photos {
             if !self.gallery_scope.includes(p) {
@@ -259,6 +273,9 @@ impl App {
                     });
             }
         });
+        if prior.0 != self.filter || prior.1 != self.gallery_scope || prior.2 != self.search {
+            self.catalog_anchor = None;
+        }
         let term = self.search.trim().to_lowercase();
         let visible: Vec<_> = self
             .photos
@@ -281,8 +298,10 @@ impl App {
                         .all(|&n| !self.photos[n].eligible() || self.photos[n].selected);
                 if ui
                     .checkbox(&mut all, format!("Select visible ({eligible})"))
+                    .on_hover_text("Click a photo, then Shift-click another to select a range of visible photos.")
                     .changed()
                 {
+                    self.catalog_anchor = None;
                     for &i in &visible {
                         self.photos[i].selected = all && self.photos[i].eligible();
                     }
@@ -298,6 +317,7 @@ impl App {
                 )
                 .clicked()
                 {
+                    self.catalog_anchor = None;
                     for row in &mut self.photos {
                         row.selected = false;
                     }
@@ -307,6 +327,7 @@ impl App {
                     }
                 }
                 if selected > 0 && flat(ui, X, "Clear").clicked() {
+                    self.catalog_anchor = None;
                     for p in &mut self.photos {
                         p.selected = false;
                     }
@@ -412,7 +433,17 @@ impl App {
             && !self.busy()
         {
             if a == Click::Select && self.photos[n].eligible() {
-                self.photos[n].selected = !self.photos[n].selected;
+                let add = !self.photos[n].selected;
+                let anchor = if ui.input(|i| i.modifiers.shift) {
+                    self.catalog_anchor
+                } else {
+                    None
+                };
+                for &index in selection_range(&visible, anchor, n) {
+                    let photo = &mut self.photos[index];
+                    photo.selected = add && photo.eligible();
+                }
+                self.catalog_anchor = Some(n);
             } else {
                 self.modal(Dialog::Inspect(n));
             }

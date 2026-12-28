@@ -171,6 +171,7 @@ struct App {
     listing_search: String,
     batch_label: String,
     review_selection: gallery::Selection,
+    catalog_anchor: Option<usize>,
     photos: Vec<Photo>,
     rows: Vec<Entry>,
     folder: Option<PathBuf>,
@@ -224,6 +225,7 @@ impl App {
             listing_search: String::new(),
             batch_label: String::new(),
             review_selection: gallery::Selection::default(),
+            catalog_anchor: None,
             photos: vec![],
             rows: vec![],
             folder: None,
@@ -263,6 +265,7 @@ impl App {
     }
     fn switch(&mut self, page: Page) {
         self.review_selection = Default::default();
+        self.catalog_anchor = None;
         self.page = page;
         self.filter = Filter::All;
         self.detail = None;

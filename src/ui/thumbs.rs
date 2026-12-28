@@ -143,6 +143,11 @@ impl Thumbs {
             .get(&Key::new(path, large, digest))
             .is_some_and(|c| c.texture.is_none())
     }
+    pub fn retry_failed(&mut self) {
+        // Retry only on request. Visible cells will enqueue the original
+        // digest again, so replacing the file still cannot change the preview.
+        self.cache.retain(|_, entry| entry.texture.is_some());
+    }
 }
 
 #[cfg(test)]

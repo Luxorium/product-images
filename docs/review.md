@@ -2,7 +2,7 @@
 
 Each photo starts **To review**. The gallery scrolls through the results in input order. Search by filename, Shopify product, handle or ID. A grouped result can match any of its listings.
 
-If your selection includes photos hidden by a catalog filter, the batch confirmation shows the count. **Deselect hidden photos** limits processing to visible matches. For local photos, the circular arrow beside **Add images** rechecks files. Replaced and missing files lose their selection. Restore the original bytes to compare or resume an earlier batch.
+In Catalog, click a photo and Shift-click another to select a range. This skips hidden and unavailable photos. Filters keep earlier selections. The batch confirmation counts hidden selections; **Deselect hidden photos** limits processing to visible matches. The circular arrow beside **Add images** rechecks local files. Replaced and missing files lose their selection. To compare again, restore the original file and choose **Retry preview**.
 
 ## Choose what to inspect first
 

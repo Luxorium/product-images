@@ -19,7 +19,7 @@ fn list(version: &str) -> Reply {
     json_reply(json!({"data":{"products":{
         "nodes":[{"id":"gid://shopify/Product/7","title":"Bottle","handle":"bottle",
             "updatedAt":version,
-            "media":{"nodes":[{},{"id":"gid://shopify/MediaImage/72","updatedAt":version,
+            "media":{"nodes":[{"__typename":"Video"},{"__typename":"MediaImage","id":"gid://shopify/MediaImage/72","updatedAt":version,
                 "image":{"url":"https://cdn.shopify.com/products/bottle.png"}}],
                 "pageInfo":{"hasNextPage":false,"endCursor":null}}}],
         "pageInfo":{"hasNextPage":false,"endCursor":"one"}
@@ -191,11 +191,11 @@ fn storefront_media_pagination_uses_product_revision_and_removes_old_images() {
     let mut store = Store::published("sample").unwrap();
     let page = json_reply(json!({"data":{"products":{
         "nodes":[{"id":"gid://shopify/Product/5","title":"Pair","handle":"pair","updatedAt":"revision-1",
-            "media":{"nodes":[{"id":"gid://shopify/MediaImage/1","image":{"url":"https://cdn.shopify.com/one.png"}}],
+            "media":{"nodes":[{"__typename":"MediaImage","id":"gid://shopify/MediaImage/1","image":{"url":"https://cdn.shopify.com/one.png"}}],
                      "pageInfo":{"hasNextPage":true,"endCursor":"media-next"}}}],
         "pageInfo":{"hasNextPage":true,"endCursor":"product-next"}}}}));
     let next = json_reply(json!({"data":{"product":{"media":{
-        "nodes":[{},{"id":"gid://shopify/MediaImage/3","image":{"url":"https://cdn.shopify.com/three.png"}}],
+        "nodes":[{"__typename":"ExternalVideo"},{"__typename":"MediaImage","id":"gid://shopify/MediaImage/3","image":{"url":"https://cdn.shopify.com/three.png"}}],
         "pageInfo":{"hasNextPage":false}}}}}));
     let empty =
         || json_reply(json!({"data":{"products":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}));
@@ -245,15 +245,15 @@ fn admin_gallery_and_products_without_photos_are_accounted_for() {
     let products = json_reply(json!({"data":{"products":{
         "nodes":[
             {"id":"gid://shopify/Product/1","title":"Video","handle":"video","media":{
-                "nodes":[{}],"pageInfo":{"hasNextPage":false}}},
+                "nodes":[{"__typename":"Video"}],"pageInfo":{"hasNextPage":false}}},
             {"id":"gid://shopify/Product/2","title":"Set","handle":"set","media":{
-                "nodes":[{}],"pageInfo":{"hasNextPage":true,"endCursor":"after-video"}}},
+                "nodes":[{"__typename":"Video"}],"pageInfo":{"hasNextPage":true,"endCursor":"after-video"}}},
             {"id":"gid://shopify/Product/3","title":"Empty","handle":"empty","media":{
                 "nodes":[],"pageInfo":{"hasNextPage":false}}}
         ],"pageInfo":{"hasNextPage":false}
     }}}));
     let gallery = json_reply(json!({"data":{"product":{"media":{
-        "nodes":[{"id":"gid://shopify/MediaImage/8","updatedAt":"today","image":null}],
+        "nodes":[{"__typename":"MediaImage","id":"gid://shopify/MediaImage/8","updatedAt":"today","image":null}],
         "pageInfo":{"hasNextPage":false}
     }}}}));
     let (_dir, rx) = server(&mut store, vec![products, gallery]);
@@ -319,10 +319,10 @@ fn shared_versioned_photos_download_once_and_keep_every_listing() {
 #[test]
 fn parallel_audit_keeps_gallery_order_and_all_selected_references() {
     let mut store = Store::published("sample").unwrap();
-    let image = |n| json!({"id":format!("gid://shopify/MediaImage/{n}"),"image":{"url":format!("https://cdn.shopify.com/{n}.png?v=1")}});
+    let image = |n| json!({"__typename":"MediaImage","id":format!("gid://shopify/MediaImage/{n}"),"image":{"url":format!("https://cdn.shopify.com/{n}.png?v=1")}});
     let product = |id, photos| json!({"id":format!("gid://shopify/Product/{id}"),"title":"Bottle","handle":format!("bottle-{id}"),"updatedAt":format!("revision-{id}"),"media":{"nodes":photos,"pageInfo":{"hasNextPage":false}}});
     let page = json_reply(json!({"data":{"products":{"nodes":[
-        product(1,vec![json!({}),image(10),image(11)]),
+        product(1,vec![json!({"__typename":"Video"}),image(10),image(11)]),
         product(2,vec![image(10),image(12)]),
         product(3,vec![image(12),image(10)]),
     ],"pageInfo":{"hasNextPage":false}}}}));
@@ -683,6 +683,24 @@ fn renewal_checks_the_new_token_on_the_same_store_and_keeps_the_previous_session
                 .contains(&format!("x-shopify-access-token: {token}"))
         );
         assert!(!String::from_utf8_lossy(&req.body).contains("test-"));
+    }
+}
+
+#[test]
+fn incomplete_images_cannot_be_mistaken_for_removed_photos() {
+    for broken in [
+        json!({}),
+        json!({"__typename":"MediaImage","image":null}),
+        json!({"__typename":"MediaImage","id":"gid://shopify/MediaImage/1","updatedAt":"v1"}),
+        json!({"__typename":"MediaImage","id":"gid://shopify/Product/1","image":null,"updatedAt":"v1"}),
+        json!({"__typename":"MediaImage","id":"gid://shopify/MediaImage/","image":null,"updatedAt":"v1"}),
+    ] {
+        let mut store = admin();
+        let mut page: Value = serde_json::from_slice(&list("v1").1).unwrap();
+        page["data"]["products"]["nodes"][0]["media"]["nodes"][1] = broken;
+        let (_tmp, rx) = server(&mut store, vec![json_reply(page)]);
+        assert!(store.catalog(&Controls::default(), |_| {}).is_err());
+        assert_eq!(rx.iter().count(), 1);
     }
 }
 

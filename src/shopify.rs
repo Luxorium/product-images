@@ -310,12 +310,22 @@ struct Media {
     #[serde(rename = "pageInfo")]
     page: Page,
 }
+// Missing fields must not look like a video. That would silently count a
+// previously synced photo as removed. Shopify explicitly returns image: null
+// for a photo still processing, which we keep as an unavailable placement.
 #[derive(Deserialize)]
-struct Node {
-    id: Option<String>,
-    #[serde(rename = "updatedAt")]
-    updated: Option<String>,
-    image: Option<Cdn>,
+#[serde(tag = "__typename")]
+enum Node {
+    MediaImage {
+        id: String,
+        #[serde(rename = "updatedAt")]
+        updated: Option<String>,
+        #[serde(deserialize_with = "Option::deserialize")]
+        image: Option<Cdn>,
+    },
+    Video,
+    ExternalVideo,
+    Model3d,
 }
 #[derive(Deserialize)]
 struct Cdn {
@@ -669,6 +679,10 @@ fn pages(
         );
         for product in products.nodes {
             ensure!(
+                !product.id.trim().is_empty(),
+                "Shopify returned a product without an ID. Sync again."
+            );
+            ensure!(
                 products_seen.insert(product.id.clone()),
                 "Shopify repeated a product during pagination. Sync again for a consistent catalog."
             );
@@ -691,10 +705,14 @@ fn pages(
                         position < 25_000,
                         "Incomplete Shopify product gallery at the pagination limit."
                     );
-                    let Some(id) = node.id else { continue }; // videos and 3D models
-                    if !id.starts_with("gid://shopify/MediaImage/") {
+                    let Node::MediaImage { id, updated, image } = node else {
                         continue;
-                    }
+                    };
+                    ensure!(
+                        id.strip_prefix("gid://shopify/MediaImage/")
+                            .is_some_and(|s| !s.trim().is_empty()),
+                        "Shopify returned an invalid photo ID. Sync again."
+                    );
                     let listing = Listing {
                         product_id: product.id.clone(),
                         media_id: id,
@@ -703,11 +721,11 @@ fn pages(
                         position,
                         first_photo,
                         uses: 1,
-                        revision: node
-                            .updated
+                        revision: updated
                             .or_else(|| product.updated.clone())
+                            .filter(|s| !s.trim().is_empty())
                             .context("Image is missing revision data")?,
-                        url: node.image.map(|i| i.url),
+                        url: image.map(|i| i.url),
                     };
                     ensure!(
                         ids.insert(listing.key()),
@@ -826,14 +844,14 @@ mod tests {
     #[test]
     fn paginates_products_and_galleries_without_losing_positions() {
         let end = json!({"hasNextPage":false,"endCursor":null});
-        let photo = |n: usize| json!({"id":format!("gid://shopify/MediaImage/{n}"),"updatedAt":"2026-11-02","image":{"url":"https://cdn.shopify.com/a.png"}});
+        let photo = |n: usize| json!({"__typename":"MediaImage","id":format!("gid://shopify/MediaImage/{n}"),"updatedAt":"2026-11-02","image":{"url":"https://cdn.shopify.com/a.png"}});
         let mut count = 0;
         let items=pages(&Controls::default(),|query,v|{
             count+=1;
             Ok(match count{
                 1=>{
                     assert_eq!(query,CATALOG);assert!(v["after"].is_null());
-                    json!({"products":{"nodes":[{"id":"A","title":"Bottle","handle":"bottle","media":{"nodes":[photo(1),{}],"pageInfo":{"hasNextPage":true,"endCursor":"gallery"}}}],"pageInfo":{"hasNextPage":true,"endCursor":"next"}}})
+                    json!({"products":{"nodes":[{"id":"A","title":"Bottle","handle":"bottle","media":{"nodes":[photo(1),{"__typename":"Model3d"}],"pageInfo":{"hasNextPage":true,"endCursor":"gallery"}}}],"pageInfo":{"hasNextPage":true,"endCursor":"next"}}})
                 },
                 2=>{
                     assert_eq!(query,MORE);assert_eq!(v["after"],"gallery");
@@ -841,7 +859,7 @@ mod tests {
                 },
                 _=>{
                     assert_eq!(v["after"],"next");
-                    json!({"products":{"nodes":[{"id":"B","title":"Box","handle":"box","media":{"nodes":[photo(1),{"id":"gid://shopify/MediaImage/5","updatedAt":"2026-11-01","image":null}],"pageInfo":end}}],"pageInfo":end}})
+                    json!({"products":{"nodes":[{"id":"B","title":"Box","handle":"box","media":{"nodes":[photo(1),{"__typename":"MediaImage","id":"gid://shopify/MediaImage/5","updatedAt":"2026-11-01","image":null}],"pageInfo":end}}],"pageInfo":end}})
                 }
             })
         },|_|{}).unwrap();

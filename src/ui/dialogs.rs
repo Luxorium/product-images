@@ -188,7 +188,7 @@ impl App {
             Dialog::Listings(_) => (SHOP, "Shopify listings", 560.),
             Dialog::Resume => (PLAY, "Resume this batch", 500.),
             Dialog::Saved(_) => (GOOD, "Approved photos exported", 468.),
-            Dialog::Discard => (UNDO, "Discard brush changes?", 426.),
+            Dialog::Discard => (UNDO, "Discard mask changes?", 426.),
             Dialog::Exit => (WARNING, "Close Luxor?", 457.),
             Dialog::Clear => (TRASH, "Clear local catalog?", 446.),
         };
@@ -1071,6 +1071,7 @@ impl App {
                 for i in hidden {
                     self.photos[i].selected = false;
                 }
+                self.catalog_anchor = None;
                 if self.selected() == 0 {
                     ui.close();
                 }
@@ -1326,6 +1327,7 @@ impl App {
             )
         {
             photo.selected = !photo.selected;
+            self.catalog_anchor = Some(n);
             ui.close();
         }
     }
@@ -1333,7 +1335,7 @@ impl App {
         for (head, body) in [
             (
                 "1   Add product photos",
-                "Use Ctrl / Cmd + O, drop a folder, or connect a Shopify store. The eye on each catalog card explains its status.",
+                "Use Ctrl / Cmd + O, drop a folder, or connect a Shopify store. The eye explains a photo’s status. Click a photo to select it, then Shift-click another for a range. Hidden photos are skipped.",
             ),
             (
                 "2   Choose a standard and model",

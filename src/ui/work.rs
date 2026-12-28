@@ -857,6 +857,7 @@ impl App {
                 self.next_sync = Some(now + Duration::from_secs(self.prefs.interval_minutes * 60));
                 self.store = Some(store);
                 self.photos = rows;
+                self.catalog_anchor = None;
                 if !same {
                     self.catalog_opened();
                 }
@@ -929,6 +930,7 @@ impl App {
         Ok(())
     }
     fn catalog_opened(&mut self) {
+        self.catalog_anchor = None;
         self.thumbs = Thumbs::new(&self.ctx);
         self.gallery_scope = super::GalleryScope::All;
         self.page = Page::Catalog;
@@ -1035,6 +1037,7 @@ impl App {
         }
     }
     pub(super) fn change_preset(&mut self, preset: Preset) {
+        self.catalog_anchor = None;
         self.prefs.preset = preset;
         for row in &mut self.photos {
             row.reassess(&self.prefs.preset);

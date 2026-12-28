@@ -142,7 +142,7 @@ impl Retouch {
             Ok(0) => self.note = Some("No pixels changed. Adjust the outline or clear it.".into()),
             Ok(_) => {
                 self.clear_outline();
-                self.note = Some("Outline applied. Undo to reverse.".into());
+                self.note = Some("Outline applied.".into());
                 self.update();
             }
             Err(e) => self.note = Some(e.to_string()),
@@ -284,7 +284,7 @@ impl Retouch {
                 ui.add(Slider::new(&mut self.brush.softness, 0.0..=1.0).max_decimals(2));
             }
             if ui
-                .add_enabled_ui(self.editor.can_undo(), |ui| tool(ui, UNDO, "Undo stroke"))
+                .add_enabled_ui(self.editor.can_undo(), |ui| tool(ui, UNDO, "Undo mask edit"))
                 .inner
                 .clicked()
                 || undo
@@ -294,7 +294,7 @@ impl Retouch {
                 self.update();
             }
             if ui
-                .add_enabled_ui(self.editor.can_redo(), |ui| tool(ui, REDO, "Redo stroke"))
+                .add_enabled_ui(self.editor.can_redo(), |ui| tool(ui, REDO, "Redo mask edit"))
                 .inner
                 .clicked()
                 || redo
@@ -310,7 +310,7 @@ impl Retouch {
                         .unwrap_or("Click a disconnected area to remove it."),
                 ));
             } else if self.mode == EditMode::Outline {
-                ui.label(muted(self.note.as_deref().unwrap_or("Click 3+ points on the photo.")));
+                ui.label(muted(self.note.as_deref().unwrap_or("Click 3+ corners.")));
             }
         });
     }
@@ -603,7 +603,7 @@ impl App {
                     ui.add_enabled_ui(interactive, |ui| e.toolbar(ui, interactive));
                 } else {
                     if missing {
-                        inline_error(ui, "Cannot display the saved result. Check the batch folder and reopen it.");
+                        inline_error(ui, "Cannot display the saved result. Restore the file in the batch folder, then retry the preview.");
                     }
                     if self.rows[n].interrupted {
                         ui.colored_label(WARN, "The last decision was interrupted. Check this result again.");
@@ -820,8 +820,9 @@ impl App {
             }
         }
         let Some(tex) = tex else {
+            let retry = label.ends_with("unavailable") && rect.height() >= 92.;
             p.text(
-                rect.center(),
+                rect.center() - vec2(0., if retry { 20. } else { 0. }),
                 Align2::CENTER_CENTER,
                 if label == "Original unavailable" {
                     "Original missing or changed"
@@ -833,6 +834,22 @@ impl App {
                 display(16.),
                 MUTED,
             );
+            if retry {
+                let button = Rect::from_center_size(rect.center() + vec2(0., 20.), vec2(156., 35.));
+                if ui
+                    .put(
+                        button,
+                        Button::new(combined(SYNC, "Retry preview", 14., GREEN)).fill(WHITE),
+                    )
+                    .on_hover_text(
+                        "Restore the same file in its original location, then try again.",
+                    )
+                    .clicked()
+                {
+                    self.thumbs.retry_failed();
+                    ui.ctx().request_repaint();
+                }
+            }
             return;
         };
         let res = ui.interact(rect, ui.id().with(label), Sense::click_and_drag());

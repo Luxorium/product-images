@@ -5,7 +5,7 @@ query LuxorCatalog($after: String) {
       title
       handle
       media(first: 10) {
-        nodes { ... on MediaImage { id updatedAt image { url } } }
+        nodes { __typename ... on MediaImage { id updatedAt image { url } } }
         pageInfo { hasNextPage endCursor }
       }
     }

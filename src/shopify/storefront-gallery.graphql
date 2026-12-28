@@ -1,7 +1,7 @@
 query LuxorPublishedMedia($product: ID!, $after: String!) {
   product(id: $product) {
     media(first: 100, after: $after) {
-      nodes { ... on MediaImage { id image { url } } }
+      nodes { __typename ... on MediaImage { id image { url } } }
       pageInfo { hasNextPage endCursor }
     }
   }
