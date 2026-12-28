@@ -11,7 +11,7 @@ product-images run --model birefnet-512 --keep-alpha --output ./batch-1 ./photos
 
 # Reuse native cutouts and make smaller thumbnails with a white background.
 product-images run --model alpha --canvas 800x800 --fill 90 \
-  --background FFFFFF --format jpeg --quality 94 \
+  --background white --format jpeg --quality 94 \
   --upscale never --output ./thumbnails ./batch-1/cutouts
 
 # Save a preset. Specify --preset for audit or run.
@@ -19,7 +19,7 @@ product-images preset --canvas 1600x2000 --fit 1450x1800 \
   --vertical end --margin 80 --upscale hold --limit-percent 10 shop.json
 ```
 
-The CLI defaults to `--model alpha` for existing cutouts. Use `birefnet-512` for the desktop default or `birefnet` for the higher-memory 1024 px model. `--keep-alpha` skips inference for inputs with fully transparent pixels.
+The CLI defaults to `--model alpha` for existing cutouts. Use `birefnet-512` for the desktop default or `birefnet` for the higher-memory 1024 px model. `--keep-alpha` skips inference for inputs with fully transparent pixels. `--background` accepts `transparent`, `white`, `black` or six-digit RGB hex. `gui --model PATH` opens a model on CPU.
 
 Input: PNG, JPEG, WebP, BMP, TIFF and GIF (first frame). Images are oriented and decoded to 8-bit RGBA. Output: transparent or solid PNG, lossless WebP, or JPEG on a solid color. Input limits are 256 MiB and 64 megapixels; canvas limit is 50 megapixels. Preserve original masters if you need metadata, animations, ICC profiles or higher bit depth.
 
@@ -33,7 +33,7 @@ product-images profile --model birefnet-512 --device cpu ./photos/bottle.jpg
 
 Use one opaque photo with a clear subject. This command runs one cutout and prints JSON without saving the photo. It reports the requested provider, observed ONNX compute events by provider, summed kernel durations and cutout time. The clock excludes model loading. Bounds are `[left, top, right, bottom]` in oriented source pixels, excluding right and bottom.
 
-The command fails if the runtime reports no compute events for the requested provider. A mixed report means some operations ran elsewhere. A fused node can represent many layers; event counts and durations cannot establish the fraction of work offloaded or the speedup. Confirm performance with vendor tools and representative batches.
+The command fails if the runtime reports no compute events for the requested provider. Some macOS runtimes may omit these events even after successful inference. A mixed report means some operations ran elsewhere. A fused node can represent many layers; event counts and durations cannot establish the fraction of work offloaded or the speedup. Confirm performance with vendor tools and representative batches.
 
 ## Build from source
 

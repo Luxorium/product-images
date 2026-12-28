@@ -1,7 +1,9 @@
+mod background;
 mod changes;
 mod detail;
 mod dialogs;
 mod gallery;
+mod listing_check;
 mod order;
 mod thumbs;
 mod widgets;
@@ -81,9 +83,11 @@ enum Dialog {
     Listings(usize),
     Resume,
     Reuse,
+    Recolor(usize),
     Reprocess,
     Label(PathBuf),
     Group(Mark),
+    CheckListings(std::sync::Arc<listing_check::Report>),
     Saved(PathBuf),
     Discard,
     Exit,
@@ -157,6 +161,7 @@ struct App {
     model_label: String,
     model_draft: Options,
     preset_draft: Preset,
+    background: background::Studio,
     custom_source: String,
     model_kind: dialogs::ModelChoice,
     page: Page,
@@ -206,6 +211,7 @@ impl App {
             logo: embedded(&ctx, "brand", include_bytes!("../assets/icon.png")),
             welcome: embedded(&ctx, "welcome", include_bytes!("../assets/welcome.png")),
             thumbs: thumbs::Thumbs::new(&ctx),
+            background: background::Studio::new(&ctx),
             ctx,
             model_label: options.display_name(),
             options,
@@ -285,10 +291,17 @@ impl App {
                 .map(|b| b.label.clone())
                 .unwrap_or_default();
         }
-        if matches!(d, Dialog::Standards | Dialog::Reuse) {
-            self.preset_draft = self.prefs.preset.clone();
+        if matches!(
+            d,
+            Dialog::Standards
+                | Dialog::Reuse
+                | Dialog::Run
+                | Dialog::Recolor(_)
+                | Dialog::Reprocess
+        ) {
+            self.begin_layout(&d);
         }
-        if matches!(d, Dialog::Listings(_)) {
+        if matches!(d, Dialog::Listings(_) | Dialog::CheckListings(_)) {
             self.listing_search.clear();
         }
         if matches!(d, Dialog::Group(_)) {

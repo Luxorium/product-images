@@ -158,6 +158,10 @@ pub struct Input {
     /// Pinned at catalog inspection or inherited from a verified input or cutout.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub source_sha256: Option<String>,
+    /// Original Shopify upload. Reusing a cutout changes the input bytes,
+    /// but this pin must still refer to the photo seen at catalog inspection.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub shopify_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub listing: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -176,6 +180,7 @@ impl Input {
             path,
             label,
             source_sha256: None,
+            shopify_sha256: None,
             listing: None,
             other_listings: Vec::new(),
             placements: Vec::new(),

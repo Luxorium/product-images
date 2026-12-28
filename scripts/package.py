@@ -151,11 +151,26 @@ def smoke(binary, ort, gui):
         scratch = folder / "profile temp"
         scratch.mkdir()
         isolated = dict(env, TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch))
-        profile = json.loads(subprocess.check_output(
-            [binary, "profile", "--model", folder, folder / "input.png"], env=isolated, timeout=60))
-        if (not profile["requested_provider_observed"] or profile["bounds"] != [5, 0, 8, 6]
-                or profile["providers"]["CPUExecutionProvider"]["kernel_events"] < 1):
+        diagnostic = subprocess.run(
+            [binary, "profile", "--model", folder, "--threads", "1", folder / "input.png"],
+            env=isolated, timeout=60, capture_output=True)
+        profile = json.loads(diagnostic.stdout)
+        print("ONNX profile:", profile, flush=True)
+        if profile["bounds"] != [5, 0, 8, 6] or profile["requested_provider"] != "CPUExecutionProvider":
             raise RuntimeError(f"Unexpected runtime assignment: {profile}")
+        if platform.system() == "Darwin" and not profile["providers"]:
+            # Some Apple builds omit per-node profiling data. In that case
+            # require correct inference AND explicit failure of the diagnostic.
+            if diagnostic.returncode != 1 or b"No compute kernels" not in diagnostic.stderr:
+                raise RuntimeError("Unverified placement must fail explicitly")
+            if profile["requested_provider_observed"]:
+                raise RuntimeError("Missing events cannot prove a provider assignment")
+            print("::warning::This macOS runtime did not report compute events for Gather.")
+        else:
+            diagnostic.check_returncode()
+            if (not profile["requested_provider_observed"]
+                    or profile["providers"]["CPUExecutionProvider"]["kernel_events"] < 1):
+                raise RuntimeError(f"Missing CPU compute event: {profile}")
         if (scratch / ".ses").exists() or list(scratch.glob("luxor-profile-*")):
             raise RuntimeError("Unexpected telemetry session or retained profiling trace")
         if gui:

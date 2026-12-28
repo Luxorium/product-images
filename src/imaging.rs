@@ -246,10 +246,8 @@ fn fit([w, h]: [u32; 2], [tw, th]: [u32; 2]) -> [u32; 2] {
     }
 }
 
-pub fn normalize(cutout: &RgbaImage, p: &Preset) -> Result<(RgbaImage, Geometry)> {
+fn target(trimmed: [u32; 2], p: &Preset) -> Result<([u32; 2], Vec<String>)> {
     let mut limits = p.bounds()?;
-    let [l, t, r, b] = bounds(cutout).context("Empty subject: the entire mask is transparent")?;
-    let trimmed = [r - l, b - t];
     let mut warnings = Vec::new();
     let requested = fit(trimmed, limits);
     let longest = |[x, y]: [u32; 2]| x.max(y);
@@ -271,6 +269,28 @@ pub fn normalize(cutout: &RgbaImage, p: &Preset) -> Result<(RgbaImage, Geometry)
         }
         _ => {}
     }
+    Ok((limits, warnings))
+}
+
+fn offset(p: &Preset, [sw, sh]: [u32; 2]) -> [u32; 2] {
+    [
+        p.horizontal.offset(p.canvas[0] - sw, p.margin),
+        p.vertical.offset(p.canvas[1] - sh, p.margin),
+    ]
+}
+
+/// Layout before resampling. The native renderer may refit a vanishing faint edge.
+#[cfg(feature = "desktop")]
+pub(crate) fn placement(trimmed: [u32; 2], p: &Preset) -> Result<([u32; 2], [u32; 2])> {
+    ensure!(!trimmed.contains(&0), "Empty subject");
+    let subject = fit(trimmed, target(trimmed, p)?.0);
+    Ok((offset(p, subject), subject))
+}
+
+pub fn normalize(cutout: &RgbaImage, p: &Preset) -> Result<(RgbaImage, Geometry)> {
+    let [l, t, r, b] = bounds(cutout).context("Empty subject: the entire mask is transparent")?;
+    let trimmed = [r - l, b - t];
+    let (limits, warnings) = target(trimmed, p)?;
     let mut crop = imageops::crop_imm(cutout, l, t, trimmed[0], trimmed[1]).to_image();
     // A very faint boundary can vanish after quantization. Verify the actual alpha
     // rectangle and refit, without deleting islands or thresholding real glass.
@@ -288,8 +308,7 @@ pub fn normalize(cutout: &RgbaImage, p: &Preset) -> Result<(RgbaImage, Geometry)
     };
     let (sw, sh) = fitted.dimensions();
     let [cw, ch] = p.canvas;
-    let x = p.horizontal.offset(cw - sw, p.margin);
-    let y = p.vertical.offset(ch - sh, p.margin);
+    let [x, y] = offset(p, [sw, sh]);
     let mut canvas = RgbaImage::new(cw, ch);
     // Copy, don't blend twice: alpha is already in the fitted pixels.
     imageops::replace(&mut canvas, &fitted, x.into(), y.into());
@@ -310,7 +329,7 @@ pub fn normalize(cutout: &RgbaImage, p: &Preset) -> Result<(RgbaImage, Geometry)
             subject: [sw, sh],
             offset: [x, y],
             canvas: p.canvas,
-            scale: longest([sw, sh]) as f64 / longest(trimmed) as f64,
+            scale: sw.max(sh) as f64 / trimmed[0].max(trimmed[1]) as f64,
             warnings,
             mask_issues: Vec::new(),
         },

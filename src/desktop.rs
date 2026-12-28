@@ -14,11 +14,22 @@ fn main() {
         }
         return;
     }
-    let files = std::env::args_os()
-        .skip(1)
-        .map(std::path::PathBuf::from)
-        .collect();
-    if let Err(error) = product_images::ui::open(files, None) {
+    let mut args = std::env::args_os().skip(1).peekable();
+    let model = if args.peek().is_some_and(|s| s == "--model") {
+        args.next();
+        let Some(path) = args.next().and_then(|v| v.into_string().ok()) else {
+            rfd::MessageDialog::new()
+                .set_title(product_images::APP_NAME)
+                .set_description("Supply a model path after --model.")
+                .show();
+            std::process::exit(2);
+        };
+        Some(path)
+    } else {
+        None
+    };
+    let files = args.map(std::path::PathBuf::from).collect();
+    if let Err(error) = product_images::ui::open(files, model) {
         rfd::MessageDialog::new()
             .set_level(rfd::MessageLevel::Error)
             .set_title(product_images::APP_NAME)

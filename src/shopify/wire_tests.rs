@@ -509,6 +509,8 @@ fn parallel_audit_keeps_gallery_order_and_all_selected_references() {
     let reused = entries[0].reuse(&output).unwrap();
     assert_eq!(reused.placements.len(), 3);
     assert_eq!(reused.placements[1].handle, "bottle-2");
+    assert_eq!(reused.shopify_sha256, entries[0].item.input.source_sha256);
+    assert_eq!(reused.source_sha256, entries[0].item.cutout_sha256);
     entries[0]
         .decide(&output, crate::review::Mark::Approved, None)
         .unwrap();
@@ -525,6 +527,7 @@ fn parallel_audit_keeps_gallery_order_and_all_selected_references() {
     assert!(!approved[0].to_string().contains("sample.myshopify.com"));
     assert_eq!(approved[0]["placements"][1]["handle"], "bottle-2");
     assert_eq!(approved[0]["placements"][2]["position"], 2);
+    assert_eq!(approved[0]["shopify_sha256"], json!(reused.shopify_sha256));
     let mut visits = 0;
     let many: Vec<_> = catalog.into_iter().cycle().take(300).collect();
     assert!(

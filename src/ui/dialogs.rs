@@ -8,7 +8,7 @@ use super::{
 use crate::{
     batch, hub,
     model::Device,
-    preset::{Anchor, Format, Preset, Size, Upscale},
+    preset::{Anchor, Preset, Size, Upscale},
     review::Mark,
     shopify::Store,
 };
@@ -179,19 +179,21 @@ impl App {
         let (icon, name, width) = match &d {
             Dialog::Import => (IMAGES, "Add images", 475.),
             Dialog::ReplaceCatalog(_, _) => (IMAGES, "Switch to local photos?", 468.),
-            Dialog::Standards => (RULES, "Image standards", 544.),
-            Dialog::Reuse => (STACK, "Reuse cutouts", 544.),
-            Dialog::Reprocess => (SYNC, "Run again from inputs", 525.),
+            Dialog::Standards => (RULES, "Image standards", 608.),
+            Dialog::Reuse => (STACK, "Reuse cutouts", 608.),
+            Dialog::Recolor(_) => (CHECKER, "Change background", 608.),
+            Dialog::Reprocess => (SYNC, "Run again from inputs", 608.),
             Dialog::Label(_) => (EDIT, "Name this batch", 460.),
             Dialog::Group(Mark::Approved) => (CHECK, "Approve selected results?", 485.),
             Dialog::Group(_) => (FLAG, "Flag selected results?", 485.),
             Dialog::Model => (AI, "Local models", 560.),
             Dialog::Connect => (SHOP, "Shopify connection", 510.),
-            Dialog::Run => (PLAY, "Process selected images", 525.),
+            Dialog::Run => (PLAY, "Process selected images", 608.),
             Dialog::Help => (HELP, "Help & shortcuts", 525.),
             Dialog::Inspect(_) => (EYE, "Image details", 495.),
             Dialog::Listings(_) => (SHOP, "Shopify listings", 560.),
             Dialog::Resume => (PLAY, "Resume this batch", 500.),
+            Dialog::CheckListings(_) => (SHOP, "Check listings before export", 540.),
             Dialog::Saved(_) => (GOOD, "Approved photos exported", 468.),
             Dialog::Discard => (UNDO, "Discard mask changes?", 426.),
             Dialog::Exit => (WARNING, "Close Luxor?", 457.),
@@ -219,7 +221,8 @@ impl App {
                 // advanced model, or using a short laptop display.
                 let reserve = match d {
                     Dialog::Connect if self.store.is_none() && !self.photos.is_empty() => 124.,
-                    Dialog::Connect | Dialog::Model | Dialog::Standards | Dialog::Reuse => 76.,
+                    Dialog::Connect | Dialog::Model | Dialog::Standards | Dialog::Reuse | Dialog::Recolor(_)
+                    | Dialog::Run | Dialog::Reprocess | Dialog::CheckListings(_) => 76.,
                     _ => 0.,
                 };
                 let max_height = (ctx.content_rect().height()-154.-reserve).max(190.);
@@ -251,6 +254,13 @@ impl App {
                             }
                         }
                         Dialog::Standards|Dialog::Reuse=>self.standard_form(ui),
+                        Dialog::Recolor(_)=>{
+                            self.background_form(ui);
+                            ui.label(title(layout_text(&self.preset_draft), 15.));
+                            ui.label("Make a separate batch for this photo using the latest saved cutout. The original batch and its approvals stay unchanged.");
+                            ui.add(Label::new(muted(self.prefs.folder.display().to_string())).truncate())
+                                .on_hover_text(self.prefs.folder.display().to_string());
+                        }
                         Dialog::Model=>model_valid=self.model_form(ui),
                         Dialog::Connect=>self.store_form(ui),
                         Dialog::Run=>self.run_form(ui),
@@ -270,6 +280,7 @@ impl App {
                         Dialog::Help=>self.help(ui),
                         Dialog::Inspect(n)=>self.inspect(ui,*n),
                         Dialog::Listings(n)=>self.listings(ui,*n),
+                        Dialog::CheckListings(report)=>self.listing_conflicts(ui,report),
                         Dialog::Resume=>{
                             ui.label("Luxor checks the original files, model and completed images before retrying missing or failed results. It keeps existing approvals.");
                             if let Some(m)=&self.manifest{
@@ -304,8 +315,9 @@ impl App {
                 if self.dialog.as_ref()==Some(&d) {
                     match d {
                         Dialog::Connect=>self.store_actions(ui),
-                        Dialog::Standards|Dialog::Reuse=>self.standard_actions(ui),
+                        Dialog::Standards|Dialog::Reuse|Dialog::Recolor(_)|Dialog::Run|Dialog::Reprocess=>self.standard_actions(ui),
                         Dialog::Model=>self.model_actions(ui,model_valid),
+                        Dialog::CheckListings(_) if action_row(ui, EXPORT, "Export saved copies", true) => self.pick_export_folder(),
                         _=>{}
                     }
                 }
@@ -318,6 +330,15 @@ impl App {
         }
         if self.dialog != Some(Dialog::Connect) {
             self.token = Zeroizing::new(String::new());
+        }
+        if let Some(task) = &self.task
+            && task.kind == super::Kind::Preview
+            && !matches!(
+                self.dialog,
+                Some(Dialog::Run | Dialog::Reprocess | Dialog::Exit)
+            )
+        {
+            task.ctrl.cancel();
         }
     }
     fn exit_form(&mut self, ui: &mut Ui) {
@@ -382,7 +403,9 @@ impl App {
                 .filter(|&i| self.rows[i].item.error.is_none())
                 .count();
             ui.label(title(format!("Visible cutouts: {count}"), 16.));
-            ui.label(muted("Create a separate batch with the latest corrections and listing links. No inference is needed. Your catalog and default standards stay as they are."));
+            ui.label(muted(
+                "Use the latest corrections and saved layout in a new batch. No model needed.",
+            ));
             ui.add(Label::new(muted(self.prefs.folder.display().to_string())).truncate())
                 .on_hover_text(self.prefs.folder.display().to_string());
         } else {
@@ -390,6 +413,7 @@ impl App {
                 "These settings control catalog checks and future exports.",
             ));
         }
+        self.background_form(ui);
         let p = &mut self.preset_draft;
         ui.horizontal_wrapped(|ui| {
             if button(ui, FOLDER, "Load preset").clicked()
@@ -400,12 +424,17 @@ impl App {
                 match Preset::load(&file) {
                     Ok(config) => {
                         *p = config;
+                        self.background.reset_colors(p, &self.prefs.recent_colors);
                         self.dialog_error = None
                     }
                     Err(e) => self.dialog_error = Some(format!("{e:#}")),
                 }
             }
-            if button(ui, SAVE, "Save as…").clicked() {
+            if ui
+                .add_enabled_ui(self.background.valid(), |ui| button(ui, SAVE, "Save as…"))
+                .inner
+                .clicked()
+            {
                 if let Err(e) = p.bounds() {
                     self.dialog_error = Some(e.to_string());
                 } else if let Some(file) = rfd::FileDialog::new()
@@ -423,6 +452,12 @@ impl App {
             }
             if flat(ui, UNDO, "Reset defaults").clicked() {
                 *p = Preset::default();
+                self.background.reset_colors(p, &self.prefs.recent_colors);
+                self.dialog_error = None;
+            }
+            if reuse && flat(ui, RULES, "My standards").clicked() {
+                *p = self.prefs.preset.clone();
+                self.background.reset_colors(p, &self.prefs.recent_colors);
                 self.dialog_error = None;
             }
         });
@@ -477,42 +512,6 @@ impl App {
         pair(ui, "Min. margin", |ui| {
             ui.add(DragValue::new(&mut p.margin).range(0..=8192).suffix(" px"));
         });
-        section(ui, "Output");
-        pair(ui, "Format", |ui| {
-            for (v, l) in [
-                (Format::Png, "PNG"),
-                (Format::Webp, "WebP"),
-                (Format::Jpeg, "JPEG"),
-            ] {
-                if ui.selectable_value(&mut p.format, v, l).changed()
-                    && p.format == Format::Jpeg
-                    && p.background.is_none()
-                {
-                    p.background = Some([255; 3]);
-                }
-            }
-            if p.format == Format::Jpeg {
-                ui.add(
-                    DragValue::new(&mut p.quality)
-                        .prefix("Quality ")
-                        .range(1..=100),
-                );
-            }
-        });
-        pair(ui, "Background", |ui| {
-            let mut solid = p.background.is_some();
-            ui.add_enabled_ui(p.format != Format::Jpeg, |ui| {
-                ui.selectable_value(&mut solid, false, "Transparent");
-            });
-            ui.selectable_value(&mut solid, true, "Solid");
-            if solid {
-                let c = p.background.get_or_insert([255; 3]);
-                ui.color_edit_button_srgb(c);
-                ui.label(muted(format!("#{}", hex::encode_upper(c))));
-            } else {
-                p.background = None;
-            }
-        });
         pair(ui, "Small subjects", |ui| {
             let label = match p.upscale {
                 Upscale::Warn => "Enlarge & warn",
@@ -544,13 +543,23 @@ impl App {
         }
     }
     fn standard_actions(&mut self, ui: &mut Ui) {
-        let valid = self.preset_draft.bounds().is_ok();
-        if self.dialog == Some(Dialog::Reuse) {
-            if action_row(ui, STACK, "Create new batch", valid) {
-                self.reuse();
-            }
-        } else if action_row(ui, CHECK, "Apply standards", valid) {
-            self.change_preset(self.preset_draft.clone());
+        let valid = !self.busy() && self.preset_draft.bounds().is_ok() && self.background.valid();
+        let (icon, text) = match self.dialog {
+            Some(Dialog::Run) => (PLAY, "Start processing"),
+            Some(Dialog::Reprocess) => (PLAY, "Create new batch"),
+            Some(Dialog::Reuse) => (STACK, "Create new batch"),
+            Some(Dialog::Recolor(_)) => (STACK, "Create new version"),
+            _ => (CHECK, "Apply standards"),
+        };
+        if !action_row(ui, icon, text, valid) {
+            return;
+        }
+        match self.dialog {
+            Some(Dialog::Run) if self.selected() > 0 => self.run(false),
+            Some(Dialog::Reprocess) if !self.review_indices().is_empty() => self.reprocess(),
+            Some(Dialog::Reuse | Dialog::Recolor(_)) => self.reuse(),
+            Some(Dialog::Standards) => self.change_preset(self.preset_draft.clone()),
+            _ => {}
         }
     }
     fn model_form(&mut self, ui: &mut Ui) -> bool {
@@ -1048,11 +1057,12 @@ impl App {
     fn reprocess_form(&mut self, ui: &mut Ui) {
         let ids = self.review_indices();
         ui.label(title(format!("{} matching inputs", ids.len()), 17.));
-        ui.label("Use the current model and standards to make a separate batch. This starts with each saved input, before edits in this batch. A batch made with Reuse cutouts starts from those cutouts.");
+        self.background_form(ui);
+        ui.label("Use the saved inputs before edits in this batch. A batch made with Reuse cutouts starts from those cutouts.");
         ui.label(muted(format!(
             "{}  ·  {}",
             self.model_label,
-            layout_text(&self.prefs.preset)
+            layout_text(&self.preset_draft)
         )));
         if self.options.keep_alpha {
             ui.label(muted("Existing transparency will be preserved. To try a model on these images, disable the transparency shortcut under Local models."));
@@ -1074,17 +1084,16 @@ impl App {
         section(ui, "Save a new batch in");
         ui.add(Label::new(muted(self.prefs.folder.display().to_string())).truncate())
             .on_hover_text(self.prefs.folder.display().to_string());
-        ui.horizontal(|ui| {
-            if flat(ui, AI, "Change model").clicked() {
-                self.modal(Dialog::Model);
-            }
-            if flat(ui, RULES, "Edit standards").clicked() {
-                self.modal(Dialog::Standards);
-            }
+        ui.add_enabled_ui(!self.busy(), |ui| {
+            ui.horizontal(|ui| {
+                if flat(ui, AI, "Change model").clicked() {
+                    self.modal(Dialog::Model);
+                }
+                if flat(ui, RULES, "Edit standards").clicked() {
+                    self.modal(Dialog::Standards);
+                }
+            })
         });
-        if action_row(ui, PLAY, "Create new batch", !ids.is_empty()) {
-            self.reprocess();
-        }
     }
     fn run_form(&mut self, ui: &mut Ui) {
         let opts = self.options_for_selection();
@@ -1095,7 +1104,11 @@ impl App {
             "Use transparency"
         };
         ui.label(title(format!("{n} selected  ·  {label}"), 17.));
-        ui.label(muted(layout_text(&self.prefs.preset)));
+        self.background_form(ui);
+        ui.label(muted(format!(
+            "{}  ·  This batch only",
+            layout_text(&self.preset_draft)
+        )));
         let term = self.search.trim().to_lowercase();
         let hidden: Vec<_> = self
             .photos
@@ -1114,7 +1127,11 @@ impl App {
                     hidden.len()
                 ),
             );
-            if button(ui, X, "Deselect hidden photos").clicked() {
+            if ui
+                .add_enabled_ui(!self.busy(), |ui| button(ui, X, "Deselect hidden photos"))
+                .inner
+                .clicked()
+            {
                 for i in hidden {
                     self.photos[i].selected = false;
                 }
@@ -1122,6 +1139,7 @@ impl App {
                 if self.selected() == 0 {
                     ui.close();
                 }
+                self.layout_sources(&Dialog::Run);
                 return;
             }
         }
@@ -1204,17 +1222,16 @@ impl App {
                 .on_hover_text(self.prefs.folder.display().to_string());
         });
         ui.label(muted("Each batch includes full-resolution cutouts, normalized exports and a report. Existing files and live listings are never replaced."));
-        ui.horizontal(|ui| {
-            if flat(ui, AI, "Change model").clicked() {
-                self.modal(Dialog::Model);
-            }
-            if flat(ui, RULES, "Edit standards").clicked() {
-                self.modal(Dialog::Standards);
-            }
+        ui.add_enabled_ui(!self.busy(), |ui| {
+            ui.horizontal(|ui| {
+                if flat(ui, AI, "Change model").clicked() {
+                    self.modal(Dialog::Model);
+                }
+                if flat(ui, RULES, "Edit standards").clicked() {
+                    self.modal(Dialog::Standards);
+                }
+            })
         });
-        if action_row(ui, PLAY, "Start processing", n > 0) {
-            self.run(false);
-        }
     }
     fn listings(&mut self, ui: &mut Ui, n: usize) {
         let Some(row) = self.rows.get(n) else {

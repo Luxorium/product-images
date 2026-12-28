@@ -604,7 +604,7 @@ impl App {
         self.zoom = 1.;
         self.pan = Vec2::ZERO;
     }
-    fn navigate(&mut self, dest: Option<usize>) {
+    pub(super) fn navigate(&mut self, dest: Option<usize>) {
         if let Some(i) = dest {
             self.detail = Some(i);
             self.reset_zoom();
@@ -803,6 +803,10 @@ impl App {
                                 .inner.clicked() {
                                 self.edit_mask(n);
                             }
+                            if ui.add_enabled_ui(!self.busy(), |ui| button(ui, CHECKER, "Background"))
+                                .inner.on_hover_text("Make a new version of this photo from its latest cutout").clicked() {
+                                self.modal(Dialog::Recolor(n));
+                            }
                             if self.rows[n].edit.is_some()
                                 && button(ui, UNDO, "Original mask").clicked()
                                 && let Some(dir) = &self.folder
@@ -884,8 +888,14 @@ impl App {
                         }
                     }
                     ui.separator();
+                    ui.label(muted("View only")).on_hover_text(
+                        "These colors help inspect edges. Use Background to change an export.",
+                    );
                     for (k, label) in ["Grid", "White", "Dark"].into_iter().enumerate() {
-                        if chip(ui, label, self.backdrop == k).clicked() {
+                        if chip(ui, label, self.backdrop == k)
+                            .on_hover_text("Inspection only. Saved images stay unchanged.")
+                            .clicked()
+                        {
                             self.backdrop = k;
                         }
                     }
@@ -946,14 +956,18 @@ impl App {
                         };
                         (Some(e.texture.clone()), description.to_owned())
                     } else {
+                        let saved = self.manifest.as_ref().map_or_else(
+                            || "Normalized".to_owned(),
+                            |m| super::background::label(&m.preset),
+                        );
                         let label = if missing {
                             "Result unavailable".into()
                         } else if self.rows[n].edit.is_some() {
-                            "Normalized  ·  Edited mask".into()
+                            format!("Export: {saved}  ·  Edited mask")
                         } else if let Some(source) = self.rows[n].item.mask_source {
-                            format!("Normalized  ·  {}", source.label())
+                            format!("Export: {saved}  ·  {}", source.label())
                         } else {
-                            "Normalized".to_owned()
+                            format!("Export: {saved}")
                         };
                         (export_tex, label)
                     };

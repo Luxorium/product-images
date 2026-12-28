@@ -145,7 +145,7 @@ struct Settings {
     horizontal: Option<Anchor>,
     #[arg(long)]
     vertical: Option<Anchor>,
-    /// transparent or RRGGBB
+    /// transparent, white, black or a custom RRGGBB hex color.
     #[arg(long)]
     background: Option<String>,
     #[arg(long)]

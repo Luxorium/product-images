@@ -1,6 +1,7 @@
 //! Each operation owns its inputs. Workers can only update the UI via events.
 use super::{
     App, Dialog, Filter, Page,
+    background::{Source, Subject},
     changes::{Change, Changes},
     detail::Retouch,
     thumbs::Thumbs,
@@ -55,6 +56,7 @@ pub(super) fn history_title(path: &Path) -> String {
 #[serde(default)]
 pub(super) struct Prefs {
     pub preset: Preset,
+    pub recent_colors: Vec<[u8; 3]>,
     pub folder: PathBuf,
     pub recent: Vec<PathBuf>,
     pub batches: HashMap<PathBuf, BatchInfo>,
@@ -72,6 +74,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Self {
             preset: Preset::default(),
+            recent_colors: Vec::new(),
             folder: PathBuf::new(),
             recent: Vec::new(),
             batches: HashMap::new(),
@@ -87,6 +90,16 @@ impl Default for Prefs {
     }
 }
 impl Prefs {
+    fn remember_color(&mut self, preset: &Preset) {
+        if let Some(color) = preset.background
+            && color != [0; 3]
+            && color != [255; 3]
+        {
+            self.recent_colors.retain(|&c| c != color);
+            self.recent_colors.insert(0, color);
+            self.recent_colors.truncate(5);
+        }
+    }
     pub fn startup_store(&self) -> Option<Store> {
         Store::published(self.public_store.as_deref()?).ok()
     }
@@ -98,6 +111,7 @@ impl Prefs {
         };
     }
     pub fn options(&self, override_model: Option<String>) -> Options {
+        let explicit = override_model.is_some();
         let model = override_model
             .or_else(|| self.source.clone())
             .unwrap_or_else(|| "birefnet-512".into());
@@ -105,7 +119,11 @@ impl Prefs {
         Options {
             model,
             keep_alpha: inference && self.keep_alpha,
-            device: if inference { self.device } else { Device::Cpu },
+            device: if inference && !explicit {
+                self.device
+            } else {
+                Device::Cpu
+            },
             threads: self.threads.clamp(1, 64),
             ..Default::default()
         }
@@ -278,6 +296,7 @@ fn merge_local(photos: &mut Vec<Photo>, rows: Vec<Photo>) -> usize {
 pub(super) enum Kind {
     Scan,
     Model,
+    Preview,
     Shop,
     RenewAdmin,
     Batch,
@@ -296,7 +315,7 @@ impl Kind {
         self.is_shop()
             || matches!(
                 self,
-                Self::Scan | Self::Batch | Self::Group | Self::Model | Self::Export
+                Self::Scan | Self::Batch | Self::Group | Self::Model | Self::Export | Self::Preview
             )
     }
 }
@@ -316,6 +335,7 @@ enum Event {
 }
 enum Outcome {
     Local(Vec<Photo>, bool),
+    Preview(Subject),
     Prepared(String),
     Synced(Store, Vec<Photo>, Coverage, Result<Changes, String>),
     Completed(PathBuf, Summary),
@@ -396,7 +416,9 @@ impl App {
         self.message = message.into();
         self.progress = None;
         self.error = None;
-        self.dialog = None;
+        if kind != Kind::Preview {
+            self.dialog = None;
+        }
         thread::spawn(move || {
             let result = worker(&w);
             w.send(Event::Done(Box::new(result)));
@@ -547,6 +569,14 @@ impl App {
         }
         self.options.clone()
     }
+    pub(super) fn preview_photo(&mut self, photo: Source) {
+        self.dialog_error = None;
+        self.start(Kind::Preview, "Preparing preview…", move |w| {
+            let subject = photo.infer(&w.ctrl, &mut |s| w.message(s))?;
+            w.ready()?;
+            Ok(Outcome::Preview(subject))
+        });
+    }
     pub(super) fn run(&mut self, resume: bool) {
         if self.busy() {
             return;
@@ -563,7 +593,7 @@ impl App {
         } else {
             inputs
         };
-        let preset = self.prefs.preset.clone();
+        let preset = self.preset_draft.clone();
         let parent = self.prefs.folder.clone();
         let old = self.folder.clone();
         self.start_batch(move || {
@@ -585,8 +615,11 @@ impl App {
         let Some(folder) = self.folder.clone() else {
             return;
         };
-        let inputs: Result<Vec<_>> = self
-            .review_indices()
+        let ids = match self.dialog {
+            Some(Dialog::Recolor(i)) => vec![i],
+            _ => self.review_indices(),
+        };
+        let inputs: Result<Vec<_>> = ids
             .into_iter()
             .map(|i| &self.rows[i])
             .filter(|row| row.item.error.is_none())
@@ -622,7 +655,7 @@ impl App {
             .map(|i| self.rows[i].original(manifest))
             .collect();
         let parent = self.prefs.folder.clone();
-        let preset = self.prefs.preset.clone();
+        let preset = self.preset_draft.clone();
         let options = self.options.clone();
         self.start_batch(move || {
             Ok(Job {
@@ -786,9 +819,10 @@ impl App {
             .entry(folder.clone())
             .or_default()
             .description = format!(
-            "{n} {unit}  ·  {}  ·  {}",
+            "{n} {unit}  ·  {}  ·  {}  ·  {}",
             manifest.model.name,
-            super::gallery::layout_text(&manifest.preset)
+            super::gallery::layout_text(&manifest.preset),
+            super::background::label(&manifest.preset)
         );
         self.remember(&folder);
         self.folder = Some(folder);
@@ -810,6 +844,14 @@ impl App {
     }
     fn finish(&mut self, out: Outcome) -> Result<()> {
         match out {
+            Outcome::Preview(subject) => {
+                if matches!(self.dialog, Some(Dialog::Run | Dialog::Reprocess)) {
+                    self.background.finish(&self.ctx, subject);
+                    self.message = "Preview ready. No files saved.".into();
+                } else {
+                    self.message = "Preview closed".into();
+                }
+            }
             Outcome::Prepared(name) => {
                 self.choose_model();
                 self.message =
@@ -911,6 +953,7 @@ impl App {
                     return Ok(());
                 }
                 let (manifest, rows) = review::open(&dir)?;
+                self.prefs.remember_color(&manifest.preset);
                 self.loaded(dir, manifest, rows);
                 self.message = format!(
                     "{}  ·  {} of {} ready  ·  {} with warnings  ·  {} failed",
@@ -1005,6 +1048,21 @@ impl App {
                     if let Err(e) = result.and_then(|out| self.finish(out)) {
                         let msg = format!("{e:#}");
                         let stopped = msg == "Stopped" || msg == "Sync stopped";
+                        if kind == Kind::Preview {
+                            self.message = if stopped {
+                                "Preview stopped"
+                            } else {
+                                "Preview unavailable"
+                            }
+                            .into();
+                            if !stopped
+                                && matches!(self.dialog, Some(Dialog::Run | Dialog::Reprocess))
+                            {
+                                self.dialog_error =
+                                    Some(format!("Could not preview this photo: {msg}"));
+                            }
+                            break;
+                        }
                         if kind == Kind::RenewAdmin {
                             // A failed verification belongs to the proposed
                             // credential. Preserve the active session's status
@@ -1086,6 +1144,7 @@ impl App {
     }
     pub(super) fn change_preset(&mut self, preset: Preset) {
         self.catalog_anchor = None;
+        self.prefs.remember_color(&preset);
         self.prefs.preset = preset;
         for row in &mut self.photos {
             row.reassess(&self.prefs.preset);
@@ -1145,6 +1204,23 @@ pub(super) fn show_folder(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_custom_colors_are_local_bounded_and_unique() {
+        let mut preferences: Prefs = serde_json::from_str("{}").unwrap();
+        for value in [1, 2, 3, 4, 5, 6, 4, 255, 0] {
+            preferences.remember_color(&Preset {
+                background: Some([value; 3]),
+                ..Default::default()
+            });
+        }
+        preferences.remember_color(&Preset::default());
+        assert_eq!(preferences.recent_colors, [4, 6, 5, 3, 2].map(|c| [c; 3]));
+        let saved = serde_json::to_string(&preferences).unwrap();
+        let loaded: Prefs = serde_json::from_str(&saved).unwrap();
+        assert_eq!(loaded.recent_colors, preferences.recent_colors);
+        assert_eq!(loaded.preset.background, None);
+    }
 
     #[test]
     fn admin_renewal_only_replaces_the_active_session_after_a_complete_sync() {
@@ -1250,6 +1326,10 @@ mod tests {
         let loaded: Prefs = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded.options(None), model);
         assert_eq!(loaded.options(Some("alpha".into())).device, Device::Cpu);
+        assert_eq!(
+            loaded.options(Some("model.json".into())).device,
+            Device::Cpu
+        );
         assert!(!loaded.auto_sync && !loaded.group_shared);
         assert_eq!(loaded.interval_minutes, 30);
     }

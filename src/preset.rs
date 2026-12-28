@@ -152,13 +152,20 @@ pub fn parse_dimensions(text: &str) -> Result<[u32; 2]> {
 }
 
 pub fn parse_color(text: &str) -> Result<Option<[u8; 3]>> {
+    let text = text.trim();
     if text.eq_ignore_ascii_case("transparent") {
         return Ok(None);
     }
-    let s = text.trim_start_matches('#');
+    if text.eq_ignore_ascii_case("white") {
+        return Ok(Some([255; 3]));
+    }
+    if text.eq_ignore_ascii_case("black") {
+        return Ok(Some([0; 3]));
+    }
+    let s = text.strip_prefix('#').unwrap_or(text);
     ensure!(
         s.len() == 6 && s.bytes().all(|c| c.is_ascii_hexdigit()),
-        "Use a six-digit hex color or transparent"
+        "Use transparent, white, black or a six-digit hex color"
     );
     Ok(Some([
         u8::from_str_radix(&s[..2], 16)?,

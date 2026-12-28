@@ -113,6 +113,7 @@ impl Listing {
     fn input(&self, store: &Store, path: PathBuf, sha256: String) -> Input {
         Input {
             path,
+            shopify_sha256: Some(sha256.clone()),
             source_sha256: Some(sha256),
             label: format!("{}-{:02}", self.handle, self.position),
             listing: Some(self.key()),

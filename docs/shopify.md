@@ -30,7 +30,9 @@ An interrupted refresh keeps the previous catalog. Stopping the first sync may l
 
 **All positions** filters first photos, other images and shared photos. Counts refer to listing placements.
 
-**Process shared images once** groups byte-identical uploads across media IDs. Turn it off for separate results. Catalog’s **Shared photos** uses media IDs shared across products. Review’s **Shared** shows grouped results. Choose **Listings** to search associated products. One decision covers every selected placement. `approved.json` includes IDs, handles and positions. Check positions before publishing.
+**Process shared images once** groups identical files across media IDs. Catalog’s **Shared photos** uses shared IDs. Review’s **Shared** shows grouped results. **Listings** finds associated products. One decision covers all selected placements.
+
+Export compares all approvals with the last sync. It warns about changed, absent or unverified listings. **Export saved copies** keeps the batch’s IDs, handles, positions and hashes in `approved.json`. Check live positions before publishing.
 
 Switching to local photos ends the session and clears selections after confirmation. An enabled startup connection stays enabled. **Disconnect** also forgets this store’s startup connection. The cache stays on disk so batches can reopen. Luxor leaves Shopify unchanged.
 

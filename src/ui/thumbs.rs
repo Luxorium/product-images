@@ -41,7 +41,7 @@ impl Key {
 
 /// Transparent source pixels can contain the old background, especially in
 /// native cutouts. Blend colors by coverage before making a smaller preview.
-fn preview(source: image::DynamicImage, size: u32) -> egui::ColorImage {
+pub(super) fn preview(source: image::DynamicImage, size: u32) -> egui::ColorImage {
     if source.width().max(source.height()) <= size {
         return widgets::rgba(&source.into_rgba8());
     }

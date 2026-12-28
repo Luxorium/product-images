@@ -548,13 +548,15 @@ pub fn export_with_progress(
                 })
             })
             .collect();
-        summary.push(
-            serde_json::json!({"image":name.to_string_lossy(),"listing":row.item.input.listing,
+        let mut record = serde_json::json!({"image":name.to_string_lossy(),"listing":row.item.input.listing,
             "other_listings":row.item.input.other_listings,
             "placements":placements,
             "source_sha256":source.source_sha256,
-            "mask_source":row.item.mask_source,"corrected":row.edited(),"sha256":hash}),
-        );
+            "mask_source":row.item.mask_source,"corrected":row.edited(),"sha256":hash});
+        if let Some(original) = source.shopify_sha256 {
+            record["shopify_sha256"] = original.into();
+        }
+        summary.push(record);
     }
     write_new(&dest.join("approved.json"), |f| {
         Ok(serde_json::to_writer_pretty(f, &summary)?)

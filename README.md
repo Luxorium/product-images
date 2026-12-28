@@ -11,10 +11,12 @@
 1. **Open the app.** Extract the entire download. Keep the executable and runtime together. See [platform notes](docs/install.md).
 2. **Try the sample catalog**, add your own photos, or choose **Connect Shopify**. Published products can sync by store domain. The Admin catalog requires `read_products`. Connections are read-only.
 3. **Set image standards.** Defaults: trim transparent padding, preserve aspect ratio, fit the entire product group to a 1,700 px longest side, and center it on a transparent 2,000 × 2,000 PNG. Choose a different canvas, alignment, background, JPEG quality, WebP, or enlargement policy.
-4. **Select needs processing** and start a batch. The sample products already have transparency and work offline. For opaque photos, the desktop downloads BiRefNet Lite 512 (183 MiB) from Hugging Face on first use. To test the download and model loading, open **Local models → Check & use**.
+4. **Select needs processing** and choose **Process selected**. Pick **Transparent**, **White**, **Black** or **Custom** and preview the layout. The samples work offline. Opaque photos use BiRefNet Lite 512 by default (183 MiB from Hugging Face on first use). To test loading, open **Local models → Check & use**.
 5. **Review** your results. Choose **Compare originals** and sort by **Check first** or **Most enlarged**. Use **New masks** to check every model cutout. Open a photo and press **Shift+A** to approve and advance or **Shift+F** to flag and advance. **Export approved** collects approved copies in a new folder.
 
 ![Desktop catalog with the sample import controls](docs/welcome.png)
+
+**Need another background?** Open a result and choose **Background** for one photo, or **Reuse cutouts** for all results matching your filters. Both keep the original batch. [Preview, colors and file formats](docs/backgrounds.md)
 
 ## What stays local
 

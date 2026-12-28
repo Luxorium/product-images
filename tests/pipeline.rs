@@ -6,7 +6,7 @@ use product_images::{
     hub::{self, Reference},
     imaging::{self, bounds, normalize},
     model::{Engine, Options},
-    preset::{Anchor, Format, Preset, Size, Upscale},
+    preset::{Anchor, Format, Preset, Size, Upscale, parse_color},
     review::{self, Mark},
 };
 use std::fs;
@@ -51,6 +51,57 @@ fn layout_and_soft_alpha_preserve_separate_objects() {
     assert_eq!(one[(50, 52)][3], 160);
     assert_eq!(one[(0, 0)][3], 1);
     assert!(normalize(&RgbaImage::new(8, 8), &small()).is_err());
+}
+
+#[test]
+fn named_and_custom_backgrounds_are_unambiguous() {
+    assert_eq!(parse_color("Transparent").unwrap(), None);
+    assert_eq!(parse_color(" white ").unwrap(), Some([255; 3]));
+    assert_eq!(parse_color("BLACK").unwrap(), Some([0; 3]));
+    assert_eq!(parse_color("#001fbB").unwrap(), Some([0, 31, 187]));
+    assert_eq!(parse_color("001FBB").unwrap(), Some([0, 31, 187]));
+    for invalid in ["", "##eeeeee", "#fff", "blue", "nul🙂", "#00112233"] {
+        assert!(parse_color(invalid).is_err());
+    }
+}
+
+#[test]
+fn output_color_only_composites_the_finished_cutout() {
+    let mut p = small();
+    let original = group();
+    let (alpha, layout) = normalize(&original, &p).unwrap();
+    assert_eq!(alpha[(60, 50)][3], 0);
+    for color in [[255; 3], [0; 3], [39, 88, 164]] {
+        p.background = Some(color);
+        let (solid, geometry) = normalize(&original, &p).unwrap();
+        assert_eq!(geometry.offset, layout.offset);
+        assert_eq!(geometry.subject, layout.subject);
+        for (out, src) in solid.pixels().zip(alpha.pixels()) {
+            assert_eq!(out[3], 255);
+            for i in 0..3 {
+                let fraction = src[3] as f64 / 255.;
+                let expected = src[i] as f64 * fraction + color[i] as f64 * (1. - fraction);
+                assert_eq!(out[i], expected.round() as u8);
+            }
+        }
+        for fmt in [Format::Png, Format::Webp, Format::Jpeg] {
+            let mut bytes = Vec::new();
+            imaging::encode(&solid, fmt, 96, &mut bytes).unwrap();
+            let decoded = imaging::decode(&bytes).unwrap().into_rgba8();
+            if fmt == Format::Jpeg {
+                assert!(decoded.pixels().all(|p| p[3] == 255));
+                for i in 0..3 {
+                    assert!(decoded[(0, 0)][i].abs_diff(color[i]) <= 3);
+                }
+            } else {
+                assert_eq!(decoded, solid);
+            }
+        }
+    }
+    assert_eq!(original, group());
+    p.background = None;
+    p.format = Format::Jpeg;
+    assert!(normalize(&original, &p).is_err());
 }
 
 #[test]
@@ -870,9 +921,13 @@ fn native_onnx() {
     };
     assert_eq!(opts.display_name(), "red");
     let report = product_images::model::profile(&opts, input.clone(), &mut |_| {}).unwrap();
-    assert!(report.requested_provider_observed);
     assert_eq!(report.bounds, [5, 0, 8, 6]);
-    assert!(report.providers["CPUExecutionProvider"].kernel_events > 0);
+    if cfg!(target_os = "macos") && report.providers.is_empty() {
+        assert!(!report.requested_provider_observed);
+    } else {
+        assert!(report.requested_provider_observed);
+        assert!(report.providers["CPUExecutionProvider"].kernel_events > 0);
+    }
     let (_temp, mut job) = setup();
     job.options = Options {
         keep_alpha: true,

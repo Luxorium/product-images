@@ -17,6 +17,8 @@ pub struct ProviderStats {
 pub struct Profile {
     pub requested_provider: &'static str,
     pub requested_provider_observed: bool,
+    pub trace_events: usize,
+    pub node_events: usize,
     pub providers: BTreeMap<String, ProviderStats>,
     pub cutout_ms: f64,
     pub bounds: [u32; 4],
@@ -46,6 +48,8 @@ fn summarize(events: Vec<Event>, device: Device, cutout_ms: f64, bounds: [u32; 4
         Device::Vitis => "VitisAIExecutionProvider",
     };
     let mut providers = BTreeMap::<String, ProviderStats>::new();
+    let trace_events = events.len();
+    let node_events = events.iter().filter(|e| e.cat == "Node").count();
     for event in events {
         // Session creation, scheduling fences and copies to the accelerator
         // do not prove that a compute operator ran on that provider.
@@ -64,6 +68,8 @@ fn summarize(events: Vec<Event>, device: Device, cutout_ms: f64, bounds: [u32; 4
     Profile {
         requested_provider,
         requested_provider_observed: providers.contains_key(requested_provider),
+        trace_events,
+        node_events,
         providers,
         cutout_ms,
         bounds,
@@ -133,6 +139,7 @@ mod tests {
         for device in [Device::Vitis, Device::Cuda, Device::Coreml] {
             let p = summarize(serde_json::from_str(events).unwrap(), device, 1., [0; 4]);
             assert!(!p.requested_provider_observed);
+            assert_eq!((p.trace_events, p.node_events), (5, 4));
             assert_eq!(p.providers.len(), 1);
             assert_eq!(p.providers["CPUExecutionProvider"].kernel_events, 2);
             assert_eq!(p.providers["CPUExecutionProvider"].kernel_time_us, 50);

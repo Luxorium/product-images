@@ -493,15 +493,17 @@ impl App {
                             self.modal(Dialog::Model);
                         }
                     });
-                    if w > 820. {
+                    if w > 680. {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let bg = if self.prefs.preset.background.is_none() {
-                                "Transparent"
-                            } else {
-                                "Solid fill"
-                            };
-                            ui.label(muted(bg));
-                            ui.label(glyph(CHECKER, 16., MUTED));
+                            let bg = super::background::label(&self.prefs.preset);
+                            if ui
+                                .add_enabled_ui(!self.busy(), |ui| flat(ui, CHECKER, &bg))
+                                .inner
+                                .on_hover_text("Change the default export background")
+                                .clicked()
+                            {
+                                self.modal(Dialog::Standards);
+                            }
                         });
                     }
                 });
@@ -666,11 +668,8 @@ impl App {
                 ui.add_enabled_ui(!self.busy(), |ui| {
                     ui.add_enabled_ui(approved > 0, |ui| {
                         if primary(ui, EXPORT, &format!("Export approved  ({approved})")).clicked()
-                            && let Some(parent) = rfd::FileDialog::new()
-                                .set_title("Choose destination for approved images")
-                                .pick_folder()
                         {
-                            self.export_approved(parent);
+                            self.check_export();
                         }
                     });
                     if let Some(folder) = self.folder.clone()
@@ -689,7 +688,11 @@ impl App {
         if let Some(manifest) = &self.manifest {
             let stopped = self.rows.len() < manifest.inputs.len() || failed > 0;
             let model = compact(&manifest.model.name, 24);
-            let layout = layout_text(&manifest.preset);
+            let layout = format!(
+                "{}  ·  {}",
+                layout_text(&manifest.preset),
+                super::background::label(&manifest.preset)
+            );
             ui.horizontal_wrapped(|ui| {
                 badge(ui, AI, &model, GREEN, SEA);
                 ui.label(muted(layout));

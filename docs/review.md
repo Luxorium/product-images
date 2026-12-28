@@ -36,7 +36,7 @@ Missing print? Choose **Fill gap** (**G**) and click the hole in the red overlay
 
 For a group, use the checkboxes and Shift-click to select a range. Only pending, completed results are eligible. Confirm the count, warnings and listing coverage. Review recovered decisions individually.
 
-**Export approved** verifies and copies every approved result in the batch, including approvals outside the current filter. The separate `approved.json` contains hashes and listing details. Treat it as private. No Shopify uploads occur.
+**Export approved** verifies and copies all approvals, including hidden ones. It warns about changed or unverified listing photos. Use **Review** or **Export saved copies**. Keep `approved.json` private. Shopify stays unchanged.
 
 ## Continue later
 
