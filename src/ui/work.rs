@@ -9,7 +9,7 @@ use crate::{
     model::{Device, Options},
     preset::Preset,
     review::{self, Entry},
-    shopify::{Listing, Store},
+    shopify::{Listing, Store, SyncImages},
 };
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
@@ -293,7 +293,7 @@ impl App {
             let listings = store.catalog(&w.ctrl, |n| {
                 w.message(format!("Reading product listings  ·  {n} photos"))
             })?;
-            let cdn = store.client();
+            let mut images = SyncImages::new(&store, preset.background);
             let count = listings.len();
             let mut rows = Vec::with_capacity(count);
             if initial {
@@ -309,17 +309,16 @@ impl App {
                     rows.push(old.clone());
                 } else {
                     w.message(format!("Checking {}  ·  {} / {count}", item.title, i + 1));
-                    let photo =
-                        match store.download_checked(&item, &cdn, &w.ctrl, preset.background) {
-                            Ok((input, inspection)) => Photo {
-                                input: Some(input),
-                                listing: Some(item),
-                                audit: inspection.compare(&preset)?,
-                                inspection: Some(inspection),
-                                selected: false,
-                            },
-                            Err(e) => Photo::read(Err(e), Some(item), &preset),
-                        };
+                    let photo = match images.check(&item, &w.ctrl) {
+                        Ok((input, inspection)) => Photo {
+                            input: Some(input),
+                            listing: Some(item),
+                            audit: inspection.compare(&preset)?,
+                            inspection: Some(inspection),
+                            selected: false,
+                        },
+                        Err(e) => Photo::read(Err(e), Some(item), &preset),
+                    };
                     w.ready()?;
                     if initial {
                         w.send(Event::Photo(Box::new(photo.clone())));
@@ -355,6 +354,11 @@ impl App {
             .filter(|p| p.selected && p.eligible())
             .filter_map(|p| p.input.clone())
             .collect();
+        let inputs = if self.group_shared {
+            batch::group_shared(inputs)
+        } else {
+            inputs
+        };
         let preset = self.prefs.preset.clone();
         let parent = self.prefs.folder.clone();
         let old = self.folder.clone();

@@ -24,4 +24,12 @@ Sync uses read-only GraphQL queries for products and product media. Shopify serv
 
 **Meets standard** covers measurable properties of the downloaded file. Shopify may deliver an optimized format. **Needs processing** lists differences. **Check manually** covers unavailable or ambiguous images, including uncertain solid backgrounds. Select the eye icon on a photo to inspect details. The download button in the catalog header creates a local JSON audit.
 
-**Disconnect** ends the session. Cached photos remain on disk so saved batches can reopen. Local processing never replaces store media. Use `approved.json` in your approved export folder to match files with Shopify product and media IDs. Publishing remains a separate action in Shopify.
+Each product keeps its own gallery. If several selected listings share one photo, **Process shared images once** saves one result. See `listing` and `other_listings` in `approved.json` for all selected product and media IDs. Turn grouping off for separate results.
+
+**Disconnect** ends the session. Cached photos remain on disk so saved batches can reopen. Publishing remains a separate action in Shopify.
+
+## Terminal
+
+`product-images shopify mock.shop --limit 3` checks three published images. Add `--catalog-only` for listing metadata without photo downloads. The command reads all catalog pages before applying a limit. Omit `--limit` for a complete audit. Supply `--preset shop.json` for your own standards. Each line of output is a JSON record. Treat audit files as private: they include local paths and product IDs.
+
+For Admin access use `--admin-token-stdin` with a pipe from a trusted secret manager. Never put a token on the command line. Both modes use the same read-only connector as the desktop.

@@ -622,6 +622,24 @@ impl App {
             17.,
         ));
         ui.label(muted(layout_text(&self.prefs.preset)));
+        if self.store.is_some() {
+            let unique = self
+                .photos
+                .iter()
+                .filter(|p| p.selected && p.eligible())
+                .filter_map(|p| p.input.as_ref().map(|i| &i.path))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+            if unique < n {
+                ui.checkbox(
+                    &mut self.group_shared,
+                    format!("Process shared images once  ·  {unique} unique photos"),
+                );
+                ui.label(muted(
+                    "The approved export keeps the links to all selected listings.",
+                ));
+            }
+        }
         if self.options.model != opts.model && opts.model == "alpha" {
             blurb(
                 ui,

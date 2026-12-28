@@ -137,7 +137,11 @@ impl Entry {
         if path.try_exists()? {
             ensure!(fs::symlink_metadata(&path)?.is_file(), "Invalid review log");
         }
-        let mut file = OpenOptions::new().append(true).create(true).open(path)?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(path)?;
         file.try_lock()
             .context("Another window is saving a decision")?;
         writeln!(file, "{}", serde_json::to_string(&decision)?)?;
@@ -234,6 +238,7 @@ pub fn export_approved(folder: &Path, entries: &[Entry], parent: &Path) -> Resul
         ensure!(hub::digest(&target)? == hash, "Export verification failed");
         summary.push(
             serde_json::json!({"image":name.to_string_lossy(),"listing":row.item.input.listing,
+            "other_listings":row.item.input.other_listings,
             "corrected":row.edit.is_some(),"sha256":hash}),
         );
     }

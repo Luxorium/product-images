@@ -12,7 +12,7 @@ Use `macos-arm64.zip` on Apple silicon (macOS 14 or later), or `macos-x64.zip` o
 
 ## Linux
 
-Extract `linux-x64.tar.gz` on a recent 64-bit distribution with Wayland or X11 and working OpenGL drivers. Run `./product-images` in the extracted folder. Keep `libonnxruntime.so` and the provider library alongside it. Native file dialogs use the desktop portal; make sure a portal implementation for your desktop is running.
+Extract `linux-x64.tar.gz` on a recent 64-bit distribution with Wayland or X11 and working OpenGL drivers. Run `./product-images` in the extracted folder. Keep `libonnxruntime.so` and the provider library alongside it. X11 needs the xkbcommon X11 library (`libxkbcommon-x11-0` on Ubuntu). Native file dialogs use the desktop portal; make sure a portal implementation for your desktop is running.
 
 ## Verify a download
 

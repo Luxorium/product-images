@@ -1,13 +1,22 @@
 //! Read-only Shopify GraphQL. Credentials live in memory. CDN requests have no Admin headers.
 use crate::{
     app_data,
+    audit::Inspection,
     batch::{Controls, Input, write_new},
     hub, imaging,
 };
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, fs, io::Write, path::PathBuf, sync::Arc, thread, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fs,
+    io::Write,
+    path::PathBuf,
+    sync::Arc,
+    thread,
+    time::Duration,
+};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -53,7 +62,20 @@ impl Listing {
             .as_deref()
             .context("Image is not ready on Shopify")?;
         validate_cdn(url, &store.domain)?;
-        let key = hub::hex(format!("{}\n{}\n{}", self.media_id, self.revision, url).as_bytes());
+        // A public product's updatedAt also changes with inventory and price.
+        // Several products may point at the same versioned Shopify media file.
+        // Admin media revisions and unversioned storefront URLs still need the date.
+        let has_version = Url::parse(url)?.query_pairs().any(|(key, value)| {
+            key == "v" && !value.is_empty() && value.bytes().all(|c| c.is_ascii_digit())
+        });
+        let revision = if !store.admin() && has_version {
+            ""
+        } else {
+            &self.revision
+        };
+        // Never reuse copies from the old WebP-negotiating downloader.
+        let key =
+            hub::hex(format!("original-v1\n{}\n{}\n{}", self.media_id, revision, url).as_bytes());
         #[cfg(test)]
         if let Some((_, root)) = &store.fixture {
             return Ok(root.join(format!("{key}.image")));
@@ -62,6 +84,83 @@ impl Listing {
             .join("shopify")
             .join(&store.domain)
             .join(format!("{key}.image")))
+    }
+    fn input(&self, path: PathBuf) -> Input {
+        Input {
+            path,
+            label: format!("{}-{:02}", self.handle, self.position),
+            listing: Some(self.key()),
+            other_listings: Vec::new(),
+        }
+    }
+}
+
+/// Inspect each distinct file once per sync, while retaining every product association.
+pub struct SyncImages<'a> {
+    store: &'a Store,
+    cdn: ureq::Agent,
+    background: Option<[u8; 3]>,
+    seen: HashMap<PathBuf, Inspection>,
+}
+impl<'a> SyncImages<'a> {
+    pub fn new(store: &'a Store, background: Option<[u8; 3]>) -> Self {
+        Self {
+            store,
+            cdn: store.client(),
+            background,
+            seen: HashMap::new(),
+        }
+    }
+    pub fn check(&mut self, row: &Listing, ctrl: &Controls) -> Result<(Input, Inspection)> {
+        ensure!(ctrl.ready(), "Sync stopped");
+        let path = row.cache_path(self.store)?;
+        if let Some(info) = self.seen.get(&path) {
+            return Ok((row.input(path), info.clone()));
+        }
+        let (input, info) = self
+            .store
+            .download_checked(row, &self.cdn, ctrl, self.background)?;
+        self.seen.insert(path, info.clone());
+        Ok((input, info))
+    }
+}
+
+/// Reopening a large store can check a hash much faster than decoding each photo.
+/// Only an inspection of these exact bytes can be reused; URLs and tokens stay out.
+#[derive(Serialize, Deserialize)]
+struct CachedInspection {
+    sha256: String,
+    inspection: Inspection,
+}
+
+impl CachedInspection {
+    fn load(path: &std::path::Path, background: Option<[u8; 3]>) -> Result<Inspection> {
+        let meta = fs::symlink_metadata(path)?;
+        ensure!(
+            meta.is_file() && meta.len() <= imaging::MAX_INPUT_BYTES,
+            "Invalid cached image"
+        );
+        let info = path.with_extension("inspection.json");
+        if fs::symlink_metadata(&info).is_ok_and(|m| m.is_file() && m.len() < 16384)
+            && let Ok(bytes) = fs::read(&info)
+            && let Ok(cached) = serde_json::from_slice::<Self>(&bytes)
+        {
+            ensure!(
+                cached.sha256 == hub::digest(path)?,
+                "Cached photo changed. Move the changed copy out of the cache and sync again."
+            );
+            let s = cached.inspection;
+            let [w, h] = s.dimensions;
+            if w > 0
+                && h > 0
+                && s.bounds
+                    .is_none_or(|[x, y, r, b]| x < r && r <= w && y < b && b <= h)
+                && (s.transparency || s.solid == background)
+            {
+                return Ok(s);
+            }
+        }
+        Ok(Inspection::read(path, background)?.0)
     }
 }
 
@@ -314,8 +413,8 @@ impl Store {
         cdn: &ureq::Agent,
         ctrl: &Controls,
         background: Option<[u8; 3]>,
-    ) -> Result<(Input, crate::audit::Inspection)> {
-        use crate::audit::Inspection;
+    ) -> Result<(Input, Inspection)> {
+        ensure!(ctrl.ready(), "Sync stopped");
         let file = row.cache_path(self)?;
         let url = row
             .url
@@ -333,9 +432,11 @@ impl Store {
             fs::create_dir_all(file.parent().context("Invalid image cache folder")?)?;
             for attempt in 0..4 {
                 ensure!(!ctrl.cancelled(), "Sync stopped");
+                // Advertising WebP or AVIF invites Shopify to transcode a compliant
+                // PNG. Request the original representation and inspect its bytes.
                 let mut response = cdn
                     .get(url)
-                    .header("Accept", "image/png, image/jpeg, image/webp, image/*")
+                    .header("Accept", "*/*")
                     .call()
                     .map_err(|_| anyhow::anyhow!("Cannot download Shopify image"))?;
                 match response.status().as_u16() {
@@ -354,12 +455,18 @@ impl Store {
                 let im = imaging::decode(&bytes)
                     .context("Shopify returned an unreadable or unsupported image")?
                     .into_rgba8();
-                inspection = Some(Inspection::measure(
-                    &im,
-                    image::guess_format(&bytes)?,
-                    background,
-                ));
+                ensure!(ctrl.ready(), "Sync stopped");
+                let measured = Inspection::measure(&im, image::guess_format(&bytes)?, background);
                 write_new(&file, |w| Ok(w.write_all(&bytes)?))?;
+                let cache = CachedInspection {
+                    sha256: hub::hex(&bytes),
+                    inspection: measured,
+                };
+                // Inspection metadata is optional. A missing sidecar costs a decode.
+                let _ = write_new(&file.with_extension("inspection.json"), |w| {
+                    Ok(serde_json::to_writer(w, &cache)?)
+                });
+                inspection = Some(cache.inspection);
                 break;
             }
             ensure!(
@@ -369,16 +476,9 @@ impl Store {
         }
         let info = match inspection {
             Some(info) => info,
-            None => Inspection::read(&file, background)?.0,
+            None => CachedInspection::load(&file, background)?,
         };
-        Ok((
-            Input {
-                path: file,
-                label: format!("{}-{:02}", row.handle, row.position),
-                listing: Some(row.key()),
-            },
-            info,
-        ))
+        Ok((row.input(file), info))
     }
 }
 

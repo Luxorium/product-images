@@ -6,8 +6,12 @@ use product_images::{
     hub,
     model::{Device, Options},
     preset::{Anchor, Format, Preset, Size, Upscale, parse_color, parse_dimensions},
+    shopify::{Store, SyncImages},
 };
-use std::{io::Write, path::PathBuf};
+use std::{
+    io::{IsTerminal, Read, Write},
+    path::PathBuf,
+};
 
 #[cfg(feature = "desktop")]
 use product_images::ui;
@@ -40,6 +44,22 @@ enum Action {
         settings: Settings,
         #[arg(required = true)]
         paths: Vec<PathBuf>,
+    },
+    /// Read and audit a Shopify catalog. No listing changes. Prints one JSON object per photo.
+    Shopify {
+        /// Store name or its myshopify.com domain. Use mock.shop for the public demo.
+        shop: String,
+        /// Read an Admin access token from a pipe. Default: published products without a token.
+        #[arg(long)]
+        admin_token_stdin: bool,
+        /// List product and media IDs without downloading the photos.
+        #[arg(long)]
+        catalog_only: bool,
+        /// Return at most this many photos from the catalog.
+        #[arg(long)]
+        limit: Option<usize>,
+        #[command(flatten)]
+        settings: Settings,
     },
     /// Write native cutouts, normalized images and a report into a new directory.
     Run {
@@ -207,6 +227,57 @@ fn main() -> Result<()> {
                 println!("{row}");
             }
             ensure!(errors == 0, "{errors} images could not be checked");
+        }
+        Some(Action::Shopify {
+            shop,
+            admin_token_stdin,
+            catalog_only,
+            limit,
+            settings,
+        }) => {
+            let p = settings.resolve()?;
+            let ctrl = Controls::default();
+            let store = if admin_token_stdin {
+                ensure!(
+                    !std::io::stdin().is_terminal(),
+                    "Pipe a token from your secret manager or use the password field in the desktop app"
+                );
+                let mut token = zeroize::Zeroizing::new(String::new());
+                std::io::stdin().take(4097).read_to_string(&mut token)?;
+                Store::new(&shop, std::mem::take(&mut *token))?
+            } else {
+                Store::published(&shop)?
+            };
+            let mut pages = 0;
+            let listings = store.catalog(&ctrl, |_| pages += 1)?;
+            let mut images = SyncImages::new(&store, p.background);
+            let count = limit.unwrap_or(listings.len()).min(listings.len());
+            eprintln!(
+                "{} catalog photos on {pages} product pages · reading {count}",
+                listings.len()
+            );
+            let mut errors = 0;
+            let mut stdout = std::io::stdout().lock();
+            for row in listings.iter().take(count) {
+                let mut result = serde_json::json!({"store":store.domain(),"product_id":row.product_id,
+                    "media_id":row.media_id,"title":row.title,"handle":row.handle,"position":row.position,
+                    "revision":row.revision,"available":row.url.is_some()});
+                if !catalog_only {
+                    match images.check(row, &ctrl) {
+                        Ok((input, info)) => {
+                            result["audit"] = serde_json::to_value(info.compare(&p)?)?;
+                            result["input"] = serde_json::to_value(input)?;
+                            result["inspection"] = serde_json::to_value(info)?;
+                        }
+                        Err(e) => {
+                            errors += 1;
+                            result["error"] = format!("{e:#}").into();
+                        }
+                    }
+                }
+                writeln!(stdout, "{result}")?;
+            }
+            ensure!(errors == 0, "{errors} photos could not be checked");
         }
         Some(Action::Run {
             settings,

@@ -2,6 +2,15 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 fn main() {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|s| s == "--smoke-test")
+    {
+        if product_images::ui::launch(Vec::new(), None, true).is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     let files = std::env::args_os()
         .skip(1)
         .map(std::path::PathBuf::from)

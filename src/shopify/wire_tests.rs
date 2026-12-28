@@ -120,6 +120,8 @@ fn admin_download_resync_and_local_export() {
     for (i, req) in requests.iter().enumerate() {
         if i == 1 || i == 4 {
             assert!(req.first.starts_with("GET /cdn/photo.png "));
+            assert!(req.headers.contains("accept: */*"));
+            assert!(!req.headers.contains("image/webp"));
             assert!(
                 !req.headers.contains("test-only-token")
                     && !req.headers.contains("shopify-access-token")
@@ -164,10 +166,48 @@ fn admin_download_resync_and_local_export() {
         })
         .unwrap();
     assert_eq!(summary.saved, 1);
+    let path = &inputs[0].path;
+    let sidecar = fs::read_to_string(path.with_extension("inspection.json")).unwrap();
+    assert!(!sidecar.contains("test-only-token") && !sidecar.contains("cdn.shopify.com"));
+    fs::write(path, b"corrupt cache").unwrap();
+    assert!(CachedInspection::load(path, None).is_err());
     for name in ["luxor-job.json", "report.jsonl"] {
         let text = fs::read_to_string(output.join(name)).unwrap();
         assert!(!text.contains("test-only-token") && !text.contains("cdn.shopify.com"));
     }
+}
+
+#[test]
+fn storefront_media_pagination_uses_product_revision_and_removes_old_images() {
+    let mut store = Store::published("sample").unwrap();
+    let page = json_reply(json!({"data":{"products":{
+        "nodes":[{"id":"gid://shopify/Product/5","title":"Pair","handle":"pair","updatedAt":"revision-1",
+            "media":{"nodes":[{"id":"gid://shopify/MediaImage/1","image":{"url":"https://cdn.shopify.com/one.png"}}],
+                     "pageInfo":{"hasNextPage":true,"endCursor":"media-next"}}}],
+        "pageInfo":{"hasNextPage":true,"endCursor":"product-next"}}}}));
+    let next = json_reply(json!({"data":{"product":{"media":{
+        "nodes":[{},{"id":"gid://shopify/MediaImage/3","image":{"url":"https://cdn.shopify.com/three.png"}}],
+        "pageInfo":{"hasNextPage":false}}}}}));
+    let empty =
+        || json_reply(json!({"data":{"products":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}));
+    let (_tmp, rx) = server(&mut store, vec![page, next, empty(), empty()]);
+    let c = Controls::default();
+    let rows = store.catalog(&c, |_| {}).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].position, 3);
+    assert_eq!(rows[1].revision, "revision-1");
+    assert!(store.catalog(&c, |_| {}).unwrap().is_empty());
+    let reqs: Vec<Value> = rx
+        .iter()
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(reqs[1]["query"], GALLERY);
+    assert_eq!(
+        reqs[1]["variables"],
+        json!({"after":"media-next","product":"gid://shopify/Product/5"})
+    );
+    assert_eq!(reqs[2]["variables"]["after"], "product-next");
+    assert!(reqs[3]["variables"]["after"].is_null());
 }
 
 #[test]
@@ -187,6 +227,30 @@ fn storefront_never_sends_admin_header() {
         PUBLISHED
     );
     assert!(Store::new("mock.shop", "test-only-token".to_string()).is_err());
+}
+
+#[test]
+fn shared_versioned_photos_download_once_and_keep_every_listing() {
+    let mut store = Store::published("example").unwrap();
+    let (_dir, rx) = server(&mut store, vec![list("v1"), picture(), picture()]);
+    let c = Controls::default();
+    let mut row = store.catalog(&c, |_| {}).unwrap().pop().unwrap();
+    row.url = Some("https://cdn.shopify.com/picture.png?v=10".into());
+    let mut sync = SyncImages::new(&store, None);
+    let first = sync.check(&row, &c).unwrap().0;
+    row.product_id = "gid://shopify/Product/21".into();
+    row.revision = "new stock".into();
+    let second = sync.check(&row, &c).unwrap().0;
+    assert_eq!(first.path, second.path);
+    assert_ne!(first.listing, second.listing);
+    let key = second.listing.clone().unwrap();
+    row.url = Some("https://cdn.shopify.com/picture.png?v=11".into());
+    let third = sync.check(&row, &c).unwrap().0;
+    assert_ne!(first.path, third.path);
+    let grouped = crate::batch::group_shared(vec![first, second, third]);
+    assert_eq!(grouped.len(), 2);
+    assert_eq!(grouped[0].other_listings, vec![key]);
+    assert_eq!(rx.iter().count(), 3);
 }
 
 #[test]

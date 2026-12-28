@@ -109,6 +109,8 @@ pub struct Input {
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub listing: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub other_listings: Vec<String>,
 }
 impl Input {
     pub fn local(path: PathBuf) -> Self {
@@ -121,8 +123,29 @@ impl Input {
             path,
             label,
             listing: None,
+            other_listings: Vec::new(),
         }
     }
+}
+
+/// Collapse selected associations of a shared Shopify image, in first-selected order.
+/// Local files keep their own names and are never grouped by visual similarity.
+pub fn group_shared(inputs: Vec<Input>) -> Vec<Input> {
+    let mut seen = BTreeMap::<PathBuf, usize>::new();
+    let mut output = Vec::<Input>::new();
+    for item in inputs {
+        if let Some(key) = item.listing.as_ref() {
+            if let Some(&n) = seen.get(&item.path) {
+                let target = &mut output[n];
+                target.other_listings.push(key.clone());
+                target.other_listings.extend(item.other_listings);
+                continue;
+            }
+            seen.insert(item.path.clone(), output.len());
+        }
+        output.push(item);
+    }
+    output
 }
 
 #[derive(Clone, Debug)]

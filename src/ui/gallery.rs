@@ -406,7 +406,12 @@ impl App {
                         .input
                         .listing
                         .as_ref()
-                        .is_some_and(|s| s.to_lowercase().contains(&query)))
+                        .is_some_and(|s| s.to_lowercase().contains(&query))
+                    || r.item
+                        .input
+                        .other_listings
+                        .iter()
+                        .any(|s| s.to_lowercase().contains(&query)))
             })
             .map(|(i, _)| i)
             .collect()

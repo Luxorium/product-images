@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONUTF8: "1"
+
 concurrency:
   group: desktop-${{ github.ref }}
   cancel-in-progress: true
@@ -42,7 +45,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth libgl1-mesa-dri libxkbcommon-dev libwayland-dev
+          sudo apt-get install -y xvfb xauth libgl1-mesa-dri libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev
       - name: Check the CLI without the desktop
         if: runner.os == 'Linux'
         run: cargo test --locked --no-default-features
@@ -61,6 +64,24 @@ jobs:
       - name: Verify Windows local ONNX inference and packaging
         if: runner.os == 'Windows'
         run: python scripts/package.py windows-x64
+      - name: Render the packaged Windows launcher on a software OpenGL device
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # The hosted runner has no physical OpenGL device. Use Mesa in a disposable
+          # copy of the extracted package; these test libraries are never distributed.
+          $dir = Join-Path $env:RUNNER_TEMP 'luxor-smoke'
+          Expand-Archive -Path (Get-Item dist/*.zip).FullName -DestinationPath $dir
+          $app = (Get-ChildItem $dir -Directory | Select-Object -First 1).FullName
+          $lib = Join-Path $dir 'mesa.7z'
+          Invoke-WebRequest 'https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z' -OutFile $lib
+          if ((Get-FileHash $lib).Hash -ne '13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c') { throw 'Wrong Mesa checksum' }
+          7z e $lib '-y' "-o$app" 'x64/opengl32.dll' 'x64/libgallium_wgl.dll'
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to extract Mesa' }
+          $env:GALLIUM_DRIVER = 'llvmpipe'
+          $p = Start-Process -FilePath (Join-Path $app 'Luxor Product Images.exe') -ArgumentList '--smoke-test' -PassThru
+          if (!$p.WaitForExit(60000)) { $p.Kill(); throw 'Window did not close' }
+          if ($p.ExitCode -ne 0) { throw "Desktop failed: $($p.ExitCode)" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.target }}
