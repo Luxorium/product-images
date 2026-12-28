@@ -120,7 +120,7 @@ pub struct Placement {
 pub struct Input {
     pub path: PathBuf,
     pub label: String,
-    /// Pinned at Shopify inspection or inherited from a verified cutout.
+    /// Pinned at catalog inspection or inherited from a verified input or cutout.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub source_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -331,18 +331,14 @@ fn process(
     let (cutout, export) = item_paths(job, index);
     let path = folder.join(&cutout);
     let dest = folder.join(&export);
-    ensure!(
-        input.path.metadata()?.len() <= imaging::MAX_INPUT_BYTES,
-        "Input exceeds 256 MiB"
-    );
-    let bytes = fs::read(&input.path)?;
+    let bytes = imaging::read_bytes(&input.path)?;
     let observed = hub::hex(&bytes);
     ensure!(
         input
             .source_sha256
             .as_ref()
             .is_none_or(|pin| pin == &observed),
-        "Image changed since inspection. Restore the original before retrying, or sync and start a new batch."
+        "Image changed since inspection. Restore the original before retrying, or recheck the catalog and start a new batch."
     );
     ensure!(
         job.hashes[index].as_ref() == Some(&observed),

@@ -81,10 +81,10 @@ fn server(store: &mut Store, replies: Vec<Reply>) -> (tempfile::TempDir, mpsc::R
                 body: payload,
             })
             .unwrap();
-            let location = if code == 302 {
-                "Location: /redirect\r\n"
-            } else {
-                ""
+            let location = match code {
+                302 => "Location: /redirect\r\n",
+                503 => "Retry-After: 1800\r\n",
+                _ => "",
             };
             // Status zero simulates a dropped connection partway through a body.
             let (code, length) = if code == 0 {
@@ -467,6 +467,238 @@ fn rate_limit_and_cancellation() {
             .to_string()
             .contains("stopped")
     );
+}
+
+#[test]
+fn internal_errors_retry_the_same_query_and_ignore_partial_data() {
+    let mut store = admin();
+    let mut partial: Value = serde_json::from_slice(&list("wrong").1).unwrap();
+    partial["errors"] = json!([{"extensions":{"code":"INTERNAL_SERVER_ERROR"}}]);
+    let mut malformed = partial.clone();
+    malformed["errors"] = json!({"message":"test-only-token"});
+    let (_tmp, requests) = server(
+        &mut store,
+        vec![json_reply(partial), list("correct"), json_reply(malformed)],
+    );
+    let ctrl = Controls::default();
+    assert_eq!(store.catalog(&ctrl, |_| {}).unwrap()[0].revision, "correct");
+    let err = store.catalog(&ctrl, |_| {}).unwrap_err();
+    assert!(!err.to_string().contains("test-only-token"));
+    let sent: Vec<_> = requests.iter().collect();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(sent[0].body, sent[1].body);
+}
+
+#[test]
+fn a_missing_upload_is_local_but_exhausted_cdn_retries_fail_the_refresh() {
+    let mut store = admin();
+    let (tmp, requests) = server(
+        &mut store,
+        vec![
+            list("v1"),
+            Reply(404, vec![]),
+            Reply(502, vec![]),
+            Reply(502, vec![]),
+            Reply(502, vec![]),
+            Reply(502, vec![]),
+        ],
+    );
+    let ctrl = Controls::default();
+    let photos = store.catalog(&ctrl, |_| {}).unwrap();
+    let mut unavailable = 0;
+    inspect_catalog(&store, &photos, None, &ctrl, |_, _, row| {
+        assert!(row.unwrap_err().to_string().contains("404"));
+        unavailable += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(unavailable, 1);
+    assert!(!ctrl.cancelled());
+    let err = inspect_catalog(&store, &photos, None, &ctrl, |_, _, _| {
+        panic!("Do not replace a catalog with a network failure")
+    })
+    .unwrap_err();
+    assert!(err.is::<TemporaryFailure>());
+    assert!(ctrl.cancelled());
+    assert_eq!(requests.iter().count(), 6);
+    assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn one_worker_can_stop_a_stalled_sibling_without_publishing_the_wrong_error() {
+    let mut store = admin();
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    store.fixture = Some((socket.local_addr().unwrap(), tmp.path().to_owned()));
+    let rows = (0..2)
+        .map(|n| Listing {
+            product_id: "gid://shopify/Product/2".into(),
+            media_id: format!("gid://shopify/MediaImage/{n}"),
+            title: "Bottle".into(),
+            handle: "bottle".into(),
+            position: n + 1,
+            first_photo: n == 0,
+            uses: 1,
+            revision: "v1".into(),
+            url: Some("https://cdn.shopify.com/photo.png".into()),
+        })
+        .collect::<Vec<_>>();
+    let (tx, rx) = mpsc::channel();
+    let caller = thread::spawn(move || {
+        let result = inspect_catalog(&store, &rows, None, &Controls::default(), |_, _, _| {
+            panic!("An unavailable connection cannot publish a photo")
+        });
+        tx.send(result).unwrap();
+    });
+    let mut peers = Vec::new();
+    for _ in 0..2 {
+        let (mut peer, _) = socket.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut request = BufReader::new(&mut peer).lines();
+        assert!(
+            request
+                .next()
+                .unwrap()
+                .unwrap()
+                .starts_with("GET /cdn/photo")
+        );
+        for line in request {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        peers.push(peer);
+    }
+    // One GET receives a long cooldown. The other remains open, with no headers.
+    peers[1]
+        .write_all(
+            b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1800\r\nContent-Length: 0\r\n\r\n",
+        )
+        .unwrap();
+    let err = rx
+        .recv_timeout(Duration::from_secs(4))
+        .unwrap()
+        .unwrap_err();
+    assert!(err.is::<TemporaryFailure>());
+    assert!(err.to_string().contains("seconds"));
+    assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
+    drop(peers);
+    caller.join().unwrap();
+}
+
+#[test]
+fn a_stalled_connection_can_be_stopped_before_headers_or_during_the_body() {
+    for headers in [false, true] {
+        let mut store = admin();
+        let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        store.fixture = Some((socket.local_addr().unwrap(), tmp.path().to_owned()));
+        let ctrl = Controls::default();
+        let stop = ctrl.clone();
+        let (tx, rx) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let reply = store.catalog(&ctrl, |_| {});
+            tx.send(reply).unwrap();
+        });
+        let (mut peer, _) = socket.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(&mut peer);
+        let mut size = 0;
+        for line in reader.by_ref().lines() {
+            let line = line.unwrap();
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                size = value.trim().parse().unwrap();
+            }
+            if line.is_empty() {
+                break;
+            }
+        }
+        assert!(size > 0);
+        reader.read_exact(&mut vec![0; size]).unwrap();
+        if headers {
+            peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{\"data\":")
+                .unwrap();
+        }
+        stop.cancel();
+        // The client must return while the socket remains open.
+        let err = rx
+            .recv_timeout(Duration::from_secs(3))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.to_string(), "Sync stopped");
+        assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
+        drop(peer);
+        client.join().unwrap();
+    }
+}
+
+#[test]
+fn long_cdn_backoff_stops_the_catalog_and_is_shared_with_the_next_refresh() {
+    let mut store = admin();
+    let (tmp, rx) = server(&mut store, vec![list("1"), Reply(503, vec![])]);
+    let ctrl = Controls::default();
+    let photos = store.catalog(&ctrl, |_| {}).unwrap();
+    let err = inspect_catalog(&store, &photos, None, &ctrl, |_, _, _| {
+        panic!("A server pause must not replace the active catalog")
+    })
+    .unwrap_err();
+    assert!(err.is::<TemporaryFailure>());
+    assert!(store.requests.remaining() > Duration::from_secs(1700));
+    let replacement = store.renewed("test-renewal".into()).unwrap();
+    let blocked = replacement
+        .catalog(&Controls::default(), |_| {})
+        .unwrap_err();
+    assert!(blocked.is::<TemporaryFailure>() && blocked.to_string().contains("seconds"));
+    assert_eq!(rx.iter().count(), 2);
+    assert_eq!(tmp.path().read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn renewal_checks_the_new_token_on_the_same_store_and_keeps_the_previous_session() {
+    let mut store = admin();
+    let (_tmp, rx) = server(&mut store, vec![Reply(401, vec![]), list("2"), list("3")]);
+    let c = Controls::default();
+    assert!(store.renewed(String::new()).is_err());
+    assert!(
+        Store::published("example")
+            .unwrap()
+            .renewed("test-renewal".into())
+            .is_err()
+    );
+    let failed = store.renewed("test-invalid".into()).unwrap();
+    assert!(failed.catalog(&c, |_| {}).is_err());
+    assert_eq!(store.catalog(&c, |_| {}).unwrap()[0].revision, "2");
+    let updated = store.renewed("test-renewal".into()).unwrap();
+    assert_eq!(updated.domain(), store.domain());
+    assert_eq!(updated.catalog(&c, |_| {}).unwrap()[0].revision, "3");
+    let sent = rx.iter().collect::<Vec<_>>();
+    assert_eq!(sent.len(), 3);
+    for (req, token) in sent
+        .iter()
+        .zip(["test-invalid", "test-only-token", "test-renewal"])
+    {
+        assert_eq!(req.first, sent[0].first);
+        assert!(
+            req.headers
+                .contains(&format!("x-shopify-access-token: {token}"))
+        );
+        assert!(!String::from_utf8_lossy(&req.body).contains("test-"));
+    }
+}
+
+#[test]
+fn a_repeated_media_node_cannot_silently_change_gallery_positions() {
+    let mut store = admin();
+    let mut page: Value = serde_json::from_slice(&list("v1").1).unwrap();
+    let gallery = &mut page["data"]["products"]["nodes"][0]["media"];
+    gallery["pageInfo"] = json!({"hasNextPage":true, "endCursor":"p2"});
+    let duplicates = json_reply(json!({"data":{"product":{"media":{
+        "nodes":[gallery["nodes"][1].clone()],"pageInfo":{"hasNextPage":false}
+    }}}}));
+    let (_tmp, rx) = server(&mut store, vec![json_reply(page), duplicates]);
+    let error = store.catalog(&Controls::default(), |_| {}).unwrap_err();
+    assert!(error.to_string().contains("repeated a photo"));
+    assert_eq!(rx.iter().count(), 2);
 }
 
 #[test]

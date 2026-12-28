@@ -107,7 +107,7 @@ impl Entry {
             Some(folder.join(name))
         }
     }
-    fn export_hash(&self) -> Option<&str> {
+    pub(crate) fn export_hash(&self) -> Option<&str> {
         self.edit
             .as_ref()
             .map(|edit| edit.export_sha256.as_str())
@@ -162,18 +162,19 @@ impl Entry {
     pub fn editor(&self, folder: &Path, job: &Manifest) -> Result<Editor> {
         let input = &self.item.input.path;
         let cutout = self.reuse(folder)?;
+        let bytes = imaging::read_bytes(&cutout.path)?;
         ensure!(
-            cutout.source_sha256 == Some(hub::digest(&cutout.path)?),
+            cutout.source_sha256 == Some(hub::hex(&bytes)),
             "Cutout has been changed outside the app"
         );
+        let mask = imaging::decode(&bytes)?.into_rgba8();
+        drop(bytes);
+        let bytes = imaging::read_bytes(input)?;
         ensure!(
-            job.hashes.get(self.item.index).and_then(Option::as_ref) == Some(&hub::digest(input)?),
+            job.hashes.get(self.item.index).and_then(Option::as_ref) == Some(&hub::hex(&bytes)),
             "The original file has changed. Start another batch to edit it."
         );
-        Editor::new(
-            imaging::read_image(input)?.into_rgba8(),
-            &imaging::read_image(&cutout.path)?.into_rgba8(),
-        )
+        Editor::new(imaging::decode(&bytes)?.into_rgba8(), &mask)
     }
     pub fn decide(&mut self, folder: &Path, mark: Mark, edit: Option<Edit>) -> Result<()> {
         if mark == Mark::Approved {
@@ -488,6 +489,10 @@ pub fn export_with_progress(
     // the currently approved revision instead of trusting the gallery snapshot.
     let _guard = lock(folder)?;
     let (_, current) = open_locked(folder, false)?;
+    ensure!(
+        current.iter().filter(|r| r.mark == Mark::Approved).count() == selected.len(),
+        "Approvals have changed. Reopen the batch before exporting."
+    );
     let current: BTreeMap<_, _> = current.into_iter().map(|r| (r.item.index, r)).collect();
     for row in &selected {
         ensure!(

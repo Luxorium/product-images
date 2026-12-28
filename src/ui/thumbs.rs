@@ -8,7 +8,36 @@ use std::{
     thread,
 };
 
-type Key = (PathBuf, u32);
+// A file can be replaced under the same name between two batches. Never
+// present the replacement as the original that produced a saved result.
+#[derive(Clone, Hash, Eq, PartialEq)]
+struct Key {
+    path: PathBuf,
+    size: u32,
+    digest: Option<String>,
+}
+
+impl Key {
+    fn new(path: &Path, large: bool, digest: Option<&str>) -> Self {
+        Self {
+            path: path.to_owned(),
+            size: if large { 1800 } else { 384 },
+            digest: digest.map(str::to_owned),
+        }
+    }
+
+    fn load(&self) -> Option<egui::ColorImage> {
+        let bytes = crate::imaging::read_bytes(&self.path).ok()?;
+        if let Some(pin) = self.digest.as_ref()
+            && &crate::hub::hex(&bytes) != pin
+        {
+            return None;
+        }
+        let photo = crate::imaging::decode(&bytes).ok()?;
+        drop(bytes);
+        Some(preview(photo, self.size))
+    }
+}
 
 /// Transparent source pixels can contain the old background, especially in
 /// native cutouts. Blend colors by coverage before making a smaller preview.
@@ -55,11 +84,9 @@ impl Thumbs {
         let (tx, ready) = mpsc::sync_channel(8);
         let ctx = ctx.clone();
         thread::spawn(move || {
-            for (path, size) in req {
-                let im = crate::imaging::read_image(&path)
-                    .ok()
-                    .map(|source| preview(source, size));
-                if tx.send(((path, size), im)).is_err() {
+            for key in req {
+                let im = key.load();
+                if tx.send((key, im)).is_err() {
                     break;
                 }
                 ctx.request_repaint();
@@ -76,7 +103,7 @@ impl Thumbs {
     pub fn update(&mut self, ctx: &Context) {
         while let Ok((key, image)) = self.ready.try_recv() {
             self.loading.remove(&key);
-            let large = key.1 > 512;
+            let large = key.size > 512;
             let texture =
                 image.map(|image| ctx.load_texture("preview", image, TextureOptions::LINEAR));
             self.cache.insert(
@@ -86,7 +113,7 @@ impl Thumbs {
                     used: self.clock,
                 },
             );
-            let same = |k: &&Key| (k.1 > 512) == large;
+            let same = |k: &&Key| (k.size > 512) == large;
             if self.cache.keys().filter(same).count() > if large { 5 } else { 112 }
                 && let Some(key) = self
                     .cache
@@ -99,9 +126,9 @@ impl Thumbs {
             }
         }
     }
-    pub fn get(&mut self, path: &Path, large: bool) -> Option<TextureHandle> {
+    pub fn get(&mut self, path: &Path, large: bool, digest: Option<&str>) -> Option<TextureHandle> {
         self.clock += 1;
-        let key = (path.to_owned(), if large { 1800 } else { 384 });
+        let key = Key::new(path, large, digest);
         if let Some(cached) = self.cache.get_mut(&key) {
             cached.used = self.clock;
             return cached.texture.clone();
@@ -111,15 +138,38 @@ impl Thumbs {
         }
         None
     }
-    pub fn failed(&self, path: &Path, large: bool) -> bool {
+    pub fn failed(&self, path: &Path, large: bool, digest: Option<&str>) -> bool {
         self.cache
-            .get(&(path.to_owned(), if large { 1800 } else { 384 }))
+            .get(&Key::new(path, large, digest))
             .is_some_and(|c| c.texture.is_none())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_same_path_can_represent_two_distinct_catalog_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("product.png");
+        let replace = |red| {
+            image::RgbaImage::from_pixel(3, 3, image::Rgba([red, 40, 50, 255]))
+                .save(&path)
+                .unwrap();
+            crate::hub::digest(&path).unwrap()
+        };
+        let first = replace(1);
+        let original = super::Key::new(&path, true, Some(&first));
+        assert_eq!(original.load().unwrap().pixels[0].r(), 1);
+        let second = replace(250);
+        let changed = super::Key::new(&path, true, Some(&second));
+        assert!(original != changed);
+        assert!(original.load().is_none());
+        assert_eq!(changed.load().unwrap().pixels[0].r(), 250);
+        replace(1);
+        assert!(original.load().is_some());
+        assert!(changed.load().is_none());
+    }
+
     #[test]
     fn transparent_pixels_do_not_tint_the_preview() {
         let im = image::RgbaImage::from_fn(4, 4, |x, _| {

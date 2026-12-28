@@ -2,6 +2,8 @@
 
 Each photo starts **To review**. The gallery scrolls through the results in input order. Search by filename, Shopify product, handle or ID. A grouped result can match any of its listings.
 
+If your selection includes photos hidden by a catalog filter, the batch confirmation shows the count. **Deselect hidden photos** limits processing to visible matches. For local photos, the circular arrow beside **Add images** rechecks files. Replaced and missing files lose their selection. Restore the original bytes to compare or resume an earlier batch.
+
 ## Choose what to inspect first
 
 - **Failed**: open a card to read the reason. Restore missing files before using **Resume / retry**. For a different model, enlargement policy or source, start another batch.
@@ -15,6 +17,8 @@ Each photo starts **To review**. The gallery scrolls through the results in inpu
 Open a card. Use **←** and **→** to move through the filtered results. Scroll over a detail to zoom and drag to pan. Check pale edges against **Dark**, then switch to **White** to look for dark fringes. Toggle **Show original** for more space.
 
 In **Edit mask**, press **M** to cycle the cutout, red overlay and grayscale mask. Use **E** to erase or **R** to restore pixels from the original. Adjust the radius with **[** and **]**. **Space + drag** moves the view. **Remove piece** erases one isolated region. Even a faint connecting pixel can join two areas. Undo with **Ctrl/Cmd+Z**, redo with **Ctrl/Cmd+Shift+Z**.
+
+For a box edge or a prop touching the product, choose **Outline** (**P**). Click at least three corners on the photo. Use **Backspace** to remove a point or **Esc** to clear the outline. **Erase inside** removes that area, **Restore inside** brings back original pixels and **Keep inside** removes everything outside the outline. Check every item in a set before using **Keep inside**. Each applied outline is one undo step.
 
 **Save revision** writes new files and returns the photo to pending review. **Original mask** returns to the first saved cutout. Your source files stay unchanged.
 

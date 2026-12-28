@@ -17,6 +17,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum ModelChoice {
@@ -72,8 +73,6 @@ impl ModelChoice {
             .unwrap_or(Self::Custom)
     }
 }
-use zeroize::Zeroizing;
-
 fn pick(ui: &mut Ui, label: &str, icon: &str, detail: &str) -> bool {
     let width = ui.available_width();
     let (r, response) = ui.allocate_exact_size(vec2(width, 74.), Sense::click());
@@ -754,7 +753,20 @@ impl App {
                     ui.label(muted("Luxor will try again at the next scheduled refresh."));
                 }
             }
-            if !store.admin() {
+            if store.admin() {
+                ui.collapsing("Renew Admin access", |ui| {
+                    ui.label(muted("Use a new read_products token for this store. The current catalog stays open during verification."));
+                    token_field(ui, &mut self.token);
+                    if ui.add_enabled_ui(!self.token.trim().is_empty(), |ui|
+                        button(ui, LOCK, "Verify token & sync")
+                    ).inner.clicked() {
+                        match store.renewed(std::mem::take(&mut *self.token)) {
+                            Ok(renewed) => self.sync(renewed),
+                            Err(e) => self.dialog_error = Some(e.to_string()),
+                        }
+                    }
+                });
+            } else {
                 let mut reopen = self.prefs.public_store.as_deref() == Some(store.domain());
                 if ui
                     .checkbox(&mut reopen, "Connect to this published catalog at startup")
@@ -767,7 +779,7 @@ impl App {
             if self.next_sync.is_none() {
                 ui.label(
                     RichText::new(if store.admin() {
-                        "Sync paused. Retry or reconnect with a fresh token."
+                        "Sync paused. Retry or renew Admin access with a fresh token."
                     } else {
                         "Sync paused. Choose Sync now to refresh this catalog."
                     })
@@ -1037,6 +1049,34 @@ impl App {
         };
         ui.label(title(format!("{n} selected  ·  {label}"), 17.));
         ui.label(muted(layout_text(&self.prefs.preset)));
+        let term = self.search.trim().to_lowercase();
+        let hidden: Vec<_> = self
+            .photos
+            .iter()
+            .enumerate()
+            .filter_map(|(i, photo)| {
+                (photo.selected && !photo.visible(self.filter, self.gallery_scope, &term))
+                    .then_some(i)
+            })
+            .collect();
+        if !hidden.is_empty() {
+            ui.colored_label(
+                WARN,
+                format!(
+                    "Includes {} selections outside the current filter.",
+                    hidden.len()
+                ),
+            );
+            if button(ui, X, "Deselect hidden photos").clicked() {
+                for i in hidden {
+                    self.photos[i].selected = false;
+                }
+                if self.selected() == 0 {
+                    ui.close();
+                }
+                return;
+            }
+        }
         if self.store.is_some() {
             let unique = self
                 .photos
@@ -1246,13 +1286,14 @@ impl App {
             let h = (ui.ctx().content_rect().height() * 0.39).clamp(190., 355.);
             let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
             checker(ui.painter(), rect, 14.);
-            if let Some(tex) = self.thumbs.get(&input.path, true) {
+            let hash = input.source_sha256.as_deref();
+            if let Some(tex) = self.thumbs.get(&input.path, true, hash) {
                 paint_texture(ui.painter(), &tex, fit(rect, tex.size_vec2()));
-            } else if self.thumbs.failed(&input.path, true) {
+            } else if self.thumbs.failed(&input.path, true, hash) {
                 ui.painter().text(
                     rect.center(),
                     Align2::CENTER_CENTER,
-                    "Preview unavailable",
+                    "File missing or changed. Recheck the catalog.",
                     display(16.),
                     RED,
                 );
@@ -1303,7 +1344,11 @@ impl App {
                 "Select photos and press Ctrl / Cmd + Enter. Open a result and use ← / → to compare photos, A to approve and F to flag. Shift + A / F also advances. In Review, use the checkboxes to decide on a group. Shift-click to select a range. New masks shows every model or adapter cutout.",
             ),
             (
-                "4   Export approved images",
+                "4   Correct a mask",
+                "Use E to erase, R to restore and M to see hidden areas. Remove piece deletes a disconnected area. For straight edges choose Outline (P), click three or more corners, then erase, restore or keep the inside. Undo with Ctrl / Cmd + Z.",
+            ),
+            (
+                "5   Export approved images",
                 "Copy your approved set to a separate folder. No changes are written to Shopify. Use Batches to return to previous work.",
             ),
         ] {

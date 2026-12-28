@@ -1,12 +1,12 @@
 //! Observable standards checks. A passing geometry check cannot guarantee a good mask.
 use crate::{
-    imaging::{self, MAX_INPUT_BYTES},
+    imaging,
     preset::{Anchor, Format, Preset, Size, Upscale},
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use image::{DynamicImage, ImageFormat, RgbaImage};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::path::Path;
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
@@ -41,13 +41,16 @@ pub struct Audit {
 
 impl Inspection {
     pub fn read(path: &Path, background: Option<[u8; 3]>) -> Result<(Self, DynamicImage)> {
-        ensure!(
-            path.metadata()?.len() <= MAX_INPUT_BYTES,
-            "File is larger than 256 MiB"
-        );
-        let bytes = fs::read(path)?;
-        let format = image::guess_format(&bytes)?;
-        let photo = imaging::decode(&bytes)?.into_rgba8();
+        Self::inspect(&imaging::read_bytes(path)?, background)
+    }
+    pub fn read_pinned(path: &Path, background: Option<[u8; 3]>) -> Result<(Self, String)> {
+        let bytes = imaging::read_bytes(path)?;
+        let info = Self::inspect(&bytes, background)?.0;
+        Ok((info, crate::hub::hex(&bytes)))
+    }
+    fn inspect(bytes: &[u8], background: Option<[u8; 3]>) -> Result<(Self, DynamicImage)> {
+        let format = image::guess_format(bytes)?;
+        let photo = imaging::decode(bytes)?.into_rgba8();
         let result = Self::measure(&photo, format, background);
         Ok((result, DynamicImage::ImageRgba8(photo)))
     }

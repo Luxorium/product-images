@@ -1,4 +1,7 @@
 //! Non-destructive mask painting. Coordinates and radii are in oriented source pixels.
+mod polygon;
+pub use polygon::{MAX_POINTS, Region};
+
 use anyhow::{Result, ensure};
 use image::{GrayImage, Luma, RgbaImage};
 use std::collections::VecDeque;

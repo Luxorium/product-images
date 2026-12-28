@@ -177,6 +177,16 @@ impl App {
                         }
                     }
                     if !self.photos.is_empty() || self.coverage.is_some() {
+                        if self.store.is_none()
+                            && tool(
+                                ui,
+                                SYNC,
+                                "Recheck local files and clear selections for changed images",
+                            )
+                            .clicked()
+                        {
+                            self.rescan();
+                        }
                         if tool(ui, EXPORT, "Export a JSON standards report").clicked()
                             && let Some(p) = rfd::FileDialog::new()
                                 .set_file_name("image-audit.json")
@@ -254,15 +264,7 @@ impl App {
             .photos
             .iter()
             .enumerate()
-            .filter(|(_, p)| {
-                (match self.filter {
-                    Filter::Needs => p.audit.status == Status::NeedsWork,
-                    Filter::Meets => p.audit.status == Status::Meets,
-                    Filter::Manual => p.audit.status == Status::Review,
-                    _ => true,
-                }) && self.gallery_scope.includes(p)
-                    && p.matches(&term)
-            })
+            .filter(|(_, p)| p.visible(self.filter, self.gallery_scope, &term))
             .map(|(i, _)| i)
             .collect();
         let selected = self.selected();
@@ -392,6 +394,10 @@ impl App {
                     .change
                     .map_or(caption, |change| change.label().to_owned()),
                 photo: path,
+                digest: photo
+                    .input
+                    .as_ref()
+                    .and_then(|i| i.source_sha256.as_deref()),
                 status: audit_status(photo),
                 selected: photo.selected,
                 hint,
@@ -805,6 +811,7 @@ impl App {
                 title: row.item.input.label.clone(),
                 subtitle,
                 photo: path.as_deref(),
+                digest: row.export_hash(),
                 status: review_status(row),
                 selected: self.review_selection.rows.contains(&n),
                 hint,
@@ -973,6 +980,7 @@ struct Cell<'a> {
     title: String,
     subtitle: String,
     photo: Option<&'a Path>,
+    digest: Option<&'a str>,
     status: State,
     selected: bool,
     hint: String,
@@ -990,13 +998,17 @@ impl Cell<'_> {
         p.rect_filled(r, 13, WHITE);
         let zone = Rect::from_min_max(r.min + vec2(7., 7.), r.max - vec2(7., 65.));
         p.rect_filled(zone, 9, Color32::from_rgb(240, 243, 242));
-        let preview = self.photo.and_then(|path| thumbs.get(path, false));
+        let preview = self
+            .photo
+            .and_then(|path| thumbs.get(path, false, self.digest));
         if let Some(tex) = &preview {
             let mut product = zone.shrink(4.);
             product.min.y += 24.;
             paint_texture(p, tex, fit(product, tex.size_vec2()));
         } else {
-            let failed = self.photo.is_none_or(|file| thumbs.failed(file, false));
+            let failed = self
+                .photo
+                .is_none_or(|file| thumbs.failed(file, false, self.digest));
             p.text(
                 zone.center(),
                 Align2::CENTER_CENTER,

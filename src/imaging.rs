@@ -7,7 +7,7 @@ use image::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    io::{BufReader, Cursor, Write},
+    io::{BufReader, Cursor, Read, Write},
     path::Path,
 };
 
@@ -49,12 +49,27 @@ pub fn decode(bytes: &[u8]) -> Result<DynamicImage> {
     Ok(image)
 }
 
-pub fn read_image(path: &Path) -> Result<DynamicImage> {
+/// Hash checks and decoding must operate on the very same bytes. Bound the
+/// read even if a file grows while it is being inspected.
+pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>> {
+    ensure!(path.is_file(), "Expected an image file: {}", path.display());
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
     ensure!(
-        path.metadata()?.len() <= MAX_INPUT_BYTES,
+        meta.is_file() && meta.len() <= MAX_INPUT_BYTES,
         "Input exceeds 256 MiB"
     );
-    decode(&std::fs::read(path)?)
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_INPUT_BYTES + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_INPUT_BYTES,
+        "Input exceeds 256 MiB"
+    );
+    Ok(bytes)
+}
+
+pub fn read_image(path: &Path) -> Result<DynamicImage> {
+    decode(&read_bytes(path)?)
 }
 
 /// Native RGB is copied verbatim. A prediction cannot make a transparent area more opaque.

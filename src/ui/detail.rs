@@ -4,7 +4,7 @@ use super::{
     widgets::*,
 };
 use crate::{
-    brush::{Brush, Editor, Tool},
+    brush::{Brush, Editor, MAX_POINTS, Region, Tool},
     review::Mark,
 };
 use eframe::egui::{Frame, *};
@@ -38,10 +38,18 @@ pub(super) struct Retouch {
     brush: Brush,
     texture: TextureHandle,
     dragging: bool,
-    pan: bool,
-    piece: bool,
+    mode: EditMode,
+    points: Vec<[f32; 2]>,
     view: MaskView,
     note: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditMode {
+    Brush,
+    Piece,
+    Outline,
+    Move,
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -87,7 +95,10 @@ impl MaskView {
 }
 impl Retouch {
     pub(super) fn unsaved(&self) -> bool {
-        self.editor.has_changes()
+        self.editor.has_changes() || !self.points.is_empty()
+    }
+    fn can_save(&self) -> bool {
+        self.editor.has_changes() && self.points.is_empty()
     }
     pub fn new(editor: Editor, ctx: &Context) -> Self {
         let view = MaskView::default();
@@ -102,8 +113,8 @@ impl Retouch {
                 ..Brush::default()
             },
             dragging: false,
-            pan: false,
-            piece: false,
+            mode: EditMode::Brush,
+            points: Vec::new(),
             view,
             note: None,
         }
@@ -111,6 +122,84 @@ impl Retouch {
     fn update(&mut self) {
         self.texture
             .set(preview(&self.editor, self.view), TextureOptions::LINEAR);
+    }
+    fn tool_mode(&mut self, mode: EditMode) {
+        self.editor.finish();
+        self.dragging = false;
+        self.mode = mode;
+        self.note = None;
+    }
+    fn clear_outline(&mut self) -> bool {
+        if self.points.is_empty() {
+            return false;
+        }
+        self.points.clear();
+        self.note = None;
+        true
+    }
+    fn apply_outline(&mut self, action: Region) {
+        match self.editor.polygon(&self.points, action) {
+            Ok(0) => self.note = Some("No pixels changed. Adjust the outline or clear it.".into()),
+            Ok(_) => {
+                self.clear_outline();
+                self.note = Some("Outline applied. Undo to reverse.".into());
+                self.update();
+            }
+            Err(e) => self.note = Some(e.to_string()),
+        }
+    }
+    fn outline_controls(&mut self, ui: &mut Ui, undo: bool) {
+        ui.horizontal_wrapped(|ui| {
+            let n = self.points.len();
+            ui.label(title(format!("Outline  ·  {n} / {MAX_POINTS}"), 14.));
+            if tool(ui, UNDO, "Remove last point (Backspace)").clicked() || undo {
+                self.points.pop();
+                self.note = None;
+                return;
+            }
+            if flat(ui, X, "Clear")
+                .on_hover_text("Clear the outline (Esc)")
+                .clicked()
+            {
+                self.clear_outline();
+                return;
+            }
+            ui.separator();
+            for (region, icon, label, detail) in [
+                (
+                    Region::Erase,
+                    ERASE,
+                    "Erase inside",
+                    "Remove the outlined area.",
+                ),
+                (
+                    Region::Restore,
+                    RESTORE,
+                    "Restore inside",
+                    "Recover original pixels in the outline.",
+                ),
+                (
+                    Region::Keep,
+                    CHECK,
+                    "Keep inside",
+                    "Remove everything outside the outline. Keep existing transparency inside.",
+                ),
+            ] {
+                if ui
+                    .add_enabled_ui(n >= 3, |ui| button(ui, icon, label))
+                    .inner
+                    .on_hover_text(detail)
+                    .on_disabled_hover_text("Click at least three points on the photo.")
+                    .clicked()
+                {
+                    self.apply_outline(region);
+                    break;
+                }
+            }
+        });
+        if let Some(message) = &self.note {
+            ui.colored_label(WARN, message);
+        }
     }
     fn toolbar(&mut self, ui: &mut Ui, keys: bool) {
         let keys = keys && !ui.ctx().wants_keyboard_input();
@@ -126,6 +215,11 @@ impl Retouch {
             self.view = self.view.next();
             self.update();
         }
+        if !self.points.is_empty() {
+            let remove = undo || shortcut(Key::Backspace);
+            self.outline_controls(ui, remove);
+            return;
+        }
         if shortcut(Key::OpenBracket) {
             self.brush.radius = (self.brush.radius / 1.25).max(0.5);
         }
@@ -134,12 +228,13 @@ impl Retouch {
         }
         let erase = shortcut(Key::E);
         let restore = shortcut(Key::R);
+        let outline = shortcut(Key::P);
         ui.horizontal_wrapped(|ui| {
             for (tool, icon, text, pressed) in [
                 (Tool::Erase, ERASE, "Erase", erase),
                 (Tool::Restore, RESTORE, "Restore", restore),
             ] {
-                let active = !self.pan && !self.piece && self.brush.tool == tool;
+                let active = self.mode == EditMode::Brush && self.brush.tool == tool;
                 if ui
                     .selectable_label(
                         active,
@@ -149,32 +244,33 @@ impl Retouch {
                     || pressed
                 {
                     self.brush.tool = tool;
-                    self.pan = false;
-                    self.piece = false;
-                    self.note = None;
+                    self.tool_mode(EditMode::Brush);
                 }
             }
             if ui
-                .selectable_label(self.piece, "Remove piece")
+                .selectable_label(self.mode == EditMode::Piece, "Remove piece")
                 .on_hover_text(
                     "Click one disconnected area to erase it. Undo restores the whole piece.",
                 )
                 .clicked()
             {
-                self.piece = true;
-                self.pan = false;
-                self.note = None;
+                self.tool_mode(EditMode::Piece);
             }
             if ui
-                .selectable_label(self.pan, combined(PAN, "Move", 14., INK))
+                .selectable_label(self.mode == EditMode::Outline, "Outline")
+                .on_hover_text("Click around a box, prop or missing area. Erase, restore or keep the inside (P).")
+                .clicked() || outline
+            {
+                self.tool_mode(EditMode::Outline);
+            }
+            if ui
+                .selectable_label(self.mode == EditMode::Move, combined(PAN, "Move", 14., INK))
                 .clicked()
             {
-                self.pan = true;
-                self.piece = false;
-                self.note = None;
+                self.tool_mode(EditMode::Move);
             }
             ui.separator();
-            if !self.piece && !self.pan {
+            if self.mode == EditMode::Brush {
                 ui.label(muted("Radius"));
                 ui.spacing_mut().slider_width = 82.;
                 ui.add(
@@ -207,16 +303,69 @@ impl Retouch {
                 self.note = None;
                 self.update();
             }
-            if self.piece {
+            if self.mode == EditMode::Piece {
                 ui.label(muted(
                     self.note
                         .as_deref()
                         .unwrap_or("Click a disconnected area to remove it."),
                 ));
+            } else if self.mode == EditMode::Outline {
+                ui.label(muted(self.note.as_deref().unwrap_or("Click 3+ points on the photo.")));
             }
         });
     }
+    fn outline(&mut self, ui: &mut Ui, res: &Response, rect: Rect, clip: Rect, allow: bool) {
+        let (w, h) = self.editor.original().dimensions();
+        let size = vec2(w as f32, h as f32);
+        let cursor = res
+            .hover_pos()
+            .filter(|&p| allow && clip.contains(p) && rect.expand(5.).contains(p))
+            .map(|p| rect.clamp(p));
+        if let Some(p) = cursor {
+            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+            if res.clicked() {
+                // Store native coordinates so a zoom or pan never moves a vertex.
+                let q = ((p - rect.min) / rect.size() * size).clamp(Vec2::ZERO, size);
+                let point = [q.x, q.y];
+                if self.points.len() == MAX_POINTS {
+                    self.note =
+                        Some("Point limit reached. Apply the outline or remove a point.".into());
+                } else if self.points.last() != Some(&point) {
+                    self.points.push(point);
+                    self.note = None;
+                }
+            }
+        }
+        let draw = ui.painter().with_clip_rect(clip);
+        let positions: Vec<_> = self
+            .points
+            .iter()
+            .map(|&[x, y]| rect.min + vec2(x, y) / size * rect.size())
+            .collect();
+        let line = |a, b, tint| {
+            draw.line_segment([a, b], stroke(3., PINE));
+            draw.line_segment([a, b], stroke(1.5, tint));
+        };
+        if let Some(&last) = positions.last() {
+            if positions.len() >= 3 {
+                line(last, positions[0], WHITE);
+            }
+            if let Some(p) = cursor {
+                draw.line_segment([last, p], stroke(1.5, GREEN));
+            }
+        }
+        for pair in positions.windows(2) {
+            line(pair[0], pair[1], MINT);
+        }
+        for p in positions {
+            draw.circle(p, 4., WHITE, stroke(1.8, GREEN));
+        }
+    }
     fn stroke(&mut self, ui: &mut Ui, res: &Response, rect: Rect, clip: Rect, allow: bool) {
+        if self.mode == EditMode::Outline {
+            self.outline(ui, res, rect, clip, allow);
+            return;
+        }
         let pos = res.hover_pos().or_else(|| res.interact_pointer_pos());
         let paint = res.is_pointer_button_down_on() || res.clicked();
         if allow
@@ -225,7 +374,7 @@ impl Retouch {
             && clip.contains(xy)
         {
             let scale = rect.width() / self.editor.original().width() as f32;
-            if self.piece {
+            if self.mode == EditMode::Piece {
                 ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
                 if res.clicked() {
                     let point = (xy - rect.min) / scale;
@@ -337,8 +486,10 @@ impl App {
         let interactive = self.can_review() && self.dialog.is_none() && self.error.is_none();
         let key = |code| interactive && ctx.input(|i| i.key_pressed(code));
         if key(Key::Escape) {
-            if edit {
-                self.exit_paint();
+            if let Some(editor) = self.retouch.as_mut() {
+                if !editor.clear_outline() {
+                    self.exit_paint();
+                }
             } else {
                 self.detail = None;
                 return;
@@ -350,16 +501,17 @@ impl App {
             .folder
             .as_deref()
             .and_then(|folder| self.rows[n].export(folder));
+        let export_hash = self.rows[n].export_hash();
         let export_tex = if edit {
             None
         } else {
             export_path
                 .as_deref()
-                .and_then(|path| self.thumbs.get(path, true))
+                .and_then(|path| self.thumbs.get(path, true, export_hash))
         };
         let missing = export_path
             .as_deref()
-            .is_some_and(|path| self.thumbs.failed(path, true));
+            .is_some_and(|path| self.thumbs.failed(path, true, export_hash));
         let decision = if interactive && !edit && !failed {
             ctx.input(|i| review_key(&i.events))
         } else {
@@ -400,7 +552,17 @@ impl App {
                         badge(ui, icon, name, fg, bg);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if edit {
-                                if primary(ui, SAVE, "Save revision").clicked() {
+                                let can_save = self.retouch.as_ref().is_some_and(Retouch::can_save);
+                                if ui
+                                    .add_enabled_ui(can_save, |ui| {
+                                        primary(ui, SAVE, "Save revision")
+                                    })
+                                    .inner
+                                    .on_disabled_hover_text(
+                                        "Apply your changes and finish any open outline first.",
+                                    )
+                                    .clicked()
+                                {
                                     self.save_mask(n);
                                 }
                             } else {
@@ -577,10 +739,17 @@ impl App {
                     area.width()
                 };
                 if split || failed {
-                    let tex = self.thumbs.get(&self.rows[n].item.input.path, true);
+                    let item = &self.rows[n].item;
+                    let hash = self
+                        .manifest
+                        .as_ref()
+                        .and_then(|m| m.hashes.get(item.index))
+                        .and_then(Option::as_deref)
+                        .or(item.input.source_sha256.as_deref());
+                    let tex = self.thumbs.get(&item.input.path, true, hash);
                     let mut r = area;
                     r.max.x = area.left() + w;
-                    let failed_preview = self.thumbs.failed(&self.rows[n].item.input.path, true);
+                    let failed_preview = self.thumbs.failed(&item.input.path, true, hash);
                     self.panel(
                         ui,
                         r,
@@ -654,7 +823,9 @@ impl App {
             p.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                if label.ends_with("unavailable") {
+                if label == "Original unavailable" {
+                    "Original missing or changed"
+                } else if label.ends_with("unavailable") {
                     "Preview unavailable"
                 } else {
                     "Loading preview…"
@@ -666,7 +837,10 @@ impl App {
         };
         let res = ui.interact(rect, ui.id().with(label), Sense::click_and_drag());
         let move_mode = !paint
-            || self.retouch.as_ref().is_some_and(|e| e.pan)
+            || self
+                .retouch
+                .as_ref()
+                .is_some_and(|e| e.mode == EditMode::Move)
             || ui.input(|i| {
                 i.key_down(Key::Space) || i.pointer.middle_down() || i.pointer.secondary_down()
             });

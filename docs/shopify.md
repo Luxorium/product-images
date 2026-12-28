@@ -16,7 +16,7 @@ Visibility depends on sales channels and store settings. Drafts can be absent. F
 2. Obtain an [Admin API access token](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens) for this store. Eligible server-side apps can request [24-hour tokens](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens/client-credentials-grant).
 3. Choose **Admin catalog**, enter the store and token, then **Connect & sync**. Never paste passwords, client secrets or Storefront tokens. Keep credentials out of chat, screenshots and source files.
 
-Admin access is session-only. Reconnect with a fresh token after expiry or restart.
+Admin access lasts one session. After expiry, choose **Manage store → Renew Admin access**. Verify a new token while keeping the catalog open. Reconnect after restarting.
 
 ## Sync and changes
 
@@ -24,7 +24,7 @@ Luxor queries products and media every 15 minutes while open by default. Change 
 
 **Manage store** shows the last completed sync, products without photos and changes since the first complete sync or **Mark changes as seen**. Refreshes preserve these changes and selections with unchanged files. **New or changed** finds additions, replacements and moves. Removed placements are counted separately. Comparison files contain hashed IDs, image checksums and positions. Published and Admin views have separate histories.
 
-An interrupted refresh keeps the previous catalog. Temporary connection failures can retry on the next scheduled sync. After a manual stop, select **Sync now** to resume syncing. Check **Unavailable** and retry before clearing changes.
+An interrupted refresh keeps the previous catalog. Temporary network failures retry during sync and again at the next scheduled refresh. After a manual stop, select **Sync now** to resume. Check **Unavailable** for missing or unreadable uploads before clearing changes.
 
 **Meets standard** covers measurable properties of the downloaded file. **Needs processing** lists differences. **Check manually** covers unavailable or ambiguous images. The eye opens details. The download button saves a JSON audit.
 

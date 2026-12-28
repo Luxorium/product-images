@@ -481,7 +481,10 @@ fn approved_export_rechecks_newer_decisions_and_cleans_up_on_error() {
     let dest = tmp.path().join("ready");
     assert!(review::export_approved(&dir, &stale, &dest).is_err());
     assert!(!dest.exists());
+    let before_new_approval = rows.clone();
     rows[1].decide(&dir, Mark::Approved, None).unwrap();
+    assert!(review::export_approved(&dir, &before_new_approval, &dest).is_err());
+    assert!(!dest.exists());
     assert!(review::export_with_progress(&dir, &rows, &dest, |i, n| i < n).is_err());
     assert_eq!(dest.read_dir().unwrap().count(), 0);
     assert!(

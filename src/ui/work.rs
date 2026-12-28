@@ -20,7 +20,7 @@ use anyhow::{Context, Result, ensure};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -165,10 +165,13 @@ pub(super) struct Photo {
 impl Photo {
     fn read(input: Result<Input>, listing: Option<Listing>, preset: &Preset) -> Self {
         let error = input.as_ref().err().map(|e| format!("{e:#}"));
-        let input = input.ok();
-        let measure = input
-            .as_ref()
-            .map(|i| Inspection::read(&i.path, preset.background).map(|pair| pair.0));
+        let mut input = input.ok();
+        let measure = input.as_mut().map(|i| {
+            Inspection::read_pinned(&i.path, preset.background).map(|(info, hash)| {
+                i.source_sha256 = Some(hash);
+                info
+            })
+        });
         let (inspection, audit) = match measure {
             Some(Ok(info)) => {
                 let audit = info.compare(preset).unwrap_or_else(|e| Audit {
@@ -222,6 +225,15 @@ impl Photo {
                     || s.media_id.to_lowercase().contains(search)
             })
     }
+    pub fn visible(&self, filter: Filter, scope: super::GalleryScope, term: &str) -> bool {
+        let status = match filter {
+            Filter::Needs => self.audit.status == Status::NeedsWork,
+            Filter::Meets => self.audit.status == Status::Meets,
+            Filter::Manual => self.audit.status == Status::Review,
+            _ => true,
+        };
+        status && scope.includes(self) && self.matches(term)
+    }
     pub fn reassess(&mut self, p: &Preset) {
         if let Some(info) = &self.inspection
             && let Ok(audit) = info.compare(p)
@@ -229,6 +241,36 @@ impl Photo {
             self.audit = audit
         }
     }
+}
+
+/// Re-adding an existing path is a fresh inspection. Carry a selection over
+/// only when it still refers to the same image bytes.
+fn merge_local(photos: &mut Vec<Photo>, rows: Vec<Photo>) -> usize {
+    let mut positions: HashMap<_, _> = photos
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| Some((p.input.as_ref()?.path.clone(), i)))
+        .collect();
+    let mut cleared = 0;
+    for mut next in rows {
+        let Some(input) = next.input.as_ref() else {
+            continue;
+        };
+        if let Some(&i) = positions.get(&input.path) {
+            let old = &photos[i];
+            next.selected = old.selected
+                && next.eligible()
+                && old.input.as_ref().is_some_and(|prior| {
+                    prior.source_sha256.is_some() && prior.source_sha256 == input.source_sha256
+                });
+            cleared += usize::from(old.selected && !next.selected);
+            photos[i] = next;
+        } else {
+            positions.insert(input.path.clone(), photos.len());
+            photos.push(next);
+        }
+    }
+    cleared
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -356,16 +398,33 @@ impl App {
         self.ctx.request_repaint();
     }
     pub(super) fn scan(&mut self, paths: Vec<PathBuf>, append: bool, demo: bool) {
-        if self.busy() {
+        self.start_scan(append, move || {
+            if demo {
+                sample_files()
+            } else {
+                batch::discover(&paths)
+            }
+        });
+    }
+    pub(super) fn rescan(&mut self) {
+        if self.store.is_some() || self.photos.is_empty() {
             return;
         }
+        let paths = self
+            .photos
+            .iter()
+            .filter_map(|p| Some(p.input.as_ref()?.path.clone()))
+            .collect();
+        self.start_scan(true, move || Ok(paths));
+    }
+    fn start_scan(
+        &mut self,
+        append: bool,
+        discover: impl FnOnce() -> Result<Vec<PathBuf>> + Send + 'static,
+    ) {
         let p = self.prefs.preset.clone();
         self.start(Kind::Scan, "Checking product photos…", move |w| {
-            let paths = if demo {
-                sample_files()?
-            } else {
-                batch::discover(&paths)?
-            };
+            let paths = discover()?;
             let total = paths.len();
             let mut rows = Vec::with_capacity(total);
             for (i, path) in paths.into_iter().enumerate() {
@@ -375,11 +434,14 @@ impl App {
                 rows.push(Photo::read(Ok(input), None, &p));
                 w.step(i + 1, total);
             }
+            w.ready()?;
             Ok(Outcome::Local(rows, append))
         });
     }
     pub(super) fn sync(&mut self, store: Store) {
-        let initial = self.store.is_none() || (self.last_sync.is_none() && self.photos.is_empty());
+        // Stream previews only onto a blank catalog. Keep a local selection
+        // intact if a connection is cancelled after reading product metadata.
+        let initial = self.last_sync.is_none() && self.photos.is_empty();
         let selected: HashMap<_, _> = if self
             .store
             .as_ref()
@@ -733,24 +795,17 @@ impl App {
                     self.photos.clear();
                 }
                 self.clear_store();
-                let mut have: BTreeSet<_> = self
-                    .photos
-                    .iter()
-                    .filter_map(|r| r.input.as_ref().map(|i| i.path.clone()))
-                    .collect();
-                for r in rows {
-                    if r.input
-                        .as_ref()
-                        .is_some_and(|i| have.insert(i.path.clone()))
-                    {
-                        self.photos.push(r);
-                    }
-                }
+                let cleared = merge_local(&mut self.photos, rows);
                 self.catalog_opened();
                 self.message = format!(
                     "Checked {} photos against your image standards",
                     self.photos.len()
                 );
+                if cleared > 0 {
+                    self.message.push_str(&format!(
+                        "  ·  Deselected changed or missing files: {cleared}"
+                    ));
+                }
             }
             Outcome::Synced(store, rows, coverage, changes) => {
                 let same = self
@@ -1103,5 +1158,32 @@ mod tests {
         ] {
             assert_eq!(history_title(Path::new(name)), name);
         }
+    }
+    #[test]
+    fn rechecking_a_folder_updates_existing_rows_and_keeps_only_unchanged_selections() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("example.png");
+        let read = || Photo::read(Ok(Input::local(file.clone())), None, &Preset::default());
+        let original = image::RgbaImage::from_pixel(8, 9, image::Rgba([1, 2, 3, 200]));
+        original.save(&file).unwrap();
+        let mut rows = vec![read()];
+        rows[0].selected = true;
+        let pin = rows[0].input.as_ref().unwrap().source_sha256.clone();
+        assert_eq!(pin, Some(crate::hub::digest(&file).unwrap()));
+        assert_eq!(merge_local(&mut rows, vec![read()]), 0);
+        assert!(rows[0].selected);
+        image::RgbaImage::new(20, 11).save(&file).unwrap();
+        assert_eq!(merge_local(&mut rows, vec![read()]), 1);
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].selected);
+        assert_eq!(rows[0].inspection.as_ref().unwrap().dimensions, [20, 11]);
+        assert_ne!(rows[0].input.as_ref().unwrap().source_sha256, pin);
+        rows[0].selected = true;
+        fs::remove_file(&file).unwrap();
+        assert_eq!(merge_local(&mut rows, vec![read()]), 1);
+        assert!(!rows[0].selected && !rows[0].eligible());
+        original.save(&file).unwrap();
+        assert_eq!(merge_local(&mut rows, vec![read()]), 0);
+        assert!(rows[0].eligible() && !rows[0].selected);
     }
 }
