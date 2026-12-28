@@ -1,5 +1,6 @@
 //! Non-destructive mask painting. Coordinates and radii are in oriented source pixels.
 mod polygon;
+mod trace;
 pub use polygon::{MAX_POINTS, Region};
 
 use anyhow::{Result, ensure};
@@ -38,7 +39,7 @@ pub struct Editor {
 }
 
 impl Editor {
-    pub fn new(original: RgbaImage, cutout: &RgbaImage) -> Result<Self> {
+    pub(crate) fn verify(original: &RgbaImage, cutout: &RgbaImage) -> Result<()> {
         ensure!(
             original.dimensions() == cutout.dimensions(),
             "Original dimensions changed; cannot edit safely"
@@ -50,11 +51,24 @@ impl Editor {
                 .all(|(a, b)| a.0[..3] == b.0[..3] && b[3] <= a[3]),
             "Original pixels differ from the saved cutout"
         );
+        Ok(())
+    }
+    pub fn new(original: RgbaImage, cutout: &RgbaImage) -> Result<Self> {
+        Self::verify(&original, cutout)?;
         let mask = GrayImage::from_fn(original.width(), original.height(), |x, y| {
             Luma([cutout.get_pixel(x, y)[3]])
         });
+        Ok(Self::with_mask(original, mask))
+    }
+    /// A failed prediction has no cutout. Start fully transparent and let
+    /// the user reveal the product explicitly, including disconnected items.
+    pub(crate) fn blank(original: RgbaImage) -> Self {
+        let mask = GrayImage::new(original.width(), original.height());
+        Self::with_mask(original, mask)
+    }
+    fn with_mask(original: RgbaImage, mask: GrayImage) -> Self {
         let limit = ((96 * 1024 * 1024) / mask.as_raw().len().max(1)).clamp(1, 32);
-        Ok(Self {
+        Self {
             original,
             mask,
             limit,
@@ -62,7 +76,7 @@ impl Editor {
             undo: VecDeque::new(),
             redo: Vec::new(),
             last: None,
-        })
+        }
     }
     pub fn original(&self) -> &RgbaImage {
         &self.original
@@ -113,30 +127,53 @@ impl Editor {
     /// Manually remove only the piece under a click. Even the faintest
     /// diagonal connection counts. Nothing is selected by size or position.
     pub fn erase_piece(&mut self, x: u32, y: u32) -> Result<usize> {
+        self.connected(x, y, false)
+    }
+
+    /// Reveal an enclosed hole, for example printed artwork mistaken for
+    /// background. Never flood the exterior, even via a diagonal path.
+    pub fn fill_gap(&mut self, x: u32, y: u32) -> Result<usize> {
+        self.connected(x, y, true)
+    }
+
+    fn connected(&mut self, x: u32, y: u32, fill: bool) -> Result<usize> {
         self.finish();
         let (w, h) = self.mask.dimensions();
-        if x >= w || y >= h || self.mask[(x, y)][0] == 0 {
+        // Include partial coverage in the hole. Treat original transparency
+        // as an opening, never as a wall that could enclose the background.
+        const RIM: u8 = 160;
+        let matches = |a: u8| if fill { a < RIM } else { a != 0 };
+        if x >= w || y >= h || !matches(self.mask[(x, y)][0]) {
             return Ok(0);
         }
         let mut next = self.mask.clone();
-        // Clear complete runs as we discover them. This avoids pushing a
+        // Change complete runs as we discover them. This avoids pushing a
         // coordinate for every pixel in a high-resolution product photo.
         let mut spans = Vec::new();
-        let mut removed = 0usize;
-        let mut clear = |x: u32, y: u32, image: &mut GrayImage| {
+        let mut changed = 0usize;
+        let mut apply = |x: u32, y: u32, image: &mut GrayImage| -> Result<_> {
             let mut left = x;
-            while left > 0 && image[(left - 1, y)][0] != 0 {
+            while left > 0 && matches(image[(left - 1, y)][0]) {
                 left -= 1;
             }
             let mut end = left;
-            while end < w && image[(end, y)][0] != 0 {
-                image[(end, y)][0] = 0;
+            while end < w && matches(image[(end, y)][0]) {
+                let alpha = if fill { self.original[(end, y)][3] } else { 0 };
+                ensure!(
+                    !fill || alpha >= RIM,
+                    "The gap reaches transparency in the original. Use the restore brush."
+                );
+                image[(end, y)][0] = alpha;
                 end += 1;
             }
-            removed += (end - left) as usize;
-            (left, end, y)
+            ensure!(
+                !fill || (left > 0 && end < w && y > 0 && y + 1 < h),
+                "This area opens onto the background. Use the restore brush or draw an outline."
+            );
+            changed += (end - left) as usize;
+            Ok((left, end, y))
         };
-        spans.push(clear(x, y, &mut next));
+        spans.push(apply(x, y, &mut next)?);
         while let Some((left, end, row)) = spans.pop() {
             for adjacent in [row.wrapping_sub(1), row + 1] {
                 if adjacent >= h {
@@ -144,27 +181,27 @@ impl Editor {
                 }
                 let mut at = left.saturating_sub(1);
                 while at < (end + 1).min(w) {
-                    if next[(at, adjacent)][0] == 0 {
+                    if !matches(next[(at, adjacent)][0]) {
                         at += 1;
                         continue;
                     }
                     ensure!(
                         spans.len() < 1_000_000,
-                        "This outline is too complex. Use the erase brush."
+                        "This outline is too complex. Use a brush."
                     );
-                    let span = clear(at, adjacent, &mut next);
+                    let span = apply(at, adjacent, &mut next)?;
                     at = span.1;
                     spans.push(span);
                 }
             }
         }
         ensure!(
-            next.as_raw().iter().any(|&v| v != 0),
+            fill || next.as_raw().iter().any(|&v| v != 0),
             "The entire mask is connected. Separate the unwanted area with the erase brush first."
         );
         let previous = std::mem::replace(&mut self.mask, next);
         self.remember(previous);
-        Ok(removed)
+        Ok(changed)
     }
 
     pub fn paint(&mut self, to: [f32; 2], brush: &Brush) {
@@ -219,6 +256,57 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gap_restores_one_enclosed_region_at_original_opacity() {
+        let src = RgbaImage::from_fn(12, 11, |x, y| image::Rgba([x as u8, y as u8, 68, 211]));
+        let mut cut = src.clone();
+        for (x, y, p) in cut.enumerate_pixels_mut() {
+            if x == 0 || y == 0 || x >= 10 || y >= 9 || (x == 7 && y == 6) {
+                p[3] = 0;
+            }
+        }
+        for (x, y, a) in [(2, 2, 0), (3, 3, 159), (2, 4, 101), (3, 4, 0)] {
+            cut[(x, y)][3] = a;
+        }
+        let mut edit = Editor::new(src.clone(), &cut).unwrap();
+        assert_eq!(edit.fill_gap(12, 1).unwrap(), 0);
+        assert_eq!(edit.fill_gap(4, 3).unwrap(), 0);
+        assert!(edit.fill_gap(10, 6).is_err());
+        assert!(!edit.has_changes());
+        assert_eq!(edit.fill_gap(3, 3).unwrap(), 4);
+        let filled = edit.cutout();
+        for (x, y, p) in filled.enumerate_pixels() {
+            let expected = if (2..=3).contains(&x) && (2..=4).contains(&y) {
+                src[(x, y)]
+            } else {
+                cut[(x, y)]
+            };
+            assert_eq!(*p, expected);
+        }
+        edit.undo();
+        assert_eq!(edit.cutout(), cut);
+        edit.redo();
+        assert_eq!(edit.cutout(), filled);
+    }
+
+    #[test]
+    fn gap_rejects_diagonal_escape_and_source_transparency_without_partial_changes() {
+        for intrinsic in [false, true] {
+            let mut src = RgbaImage::from_pixel(7, 7, image::Rgba([255; 4]));
+            if intrinsic {
+                src[(1, 1)][3] = 0;
+            }
+            let mut cut = src.clone();
+            for i in u32::from(intrinsic)..=4 {
+                cut[(i, i)][3] = 0;
+            }
+            let mut edit = Editor::new(src, &cut).unwrap();
+            assert!(edit.fill_gap(4, 4).is_err());
+            assert_eq!(edit.cutout(), cut);
+            assert!(!edit.has_changes());
+        }
+    }
 
     #[test]
     fn click_removal_is_reversible_and_only_follows_the_chosen_piece() {

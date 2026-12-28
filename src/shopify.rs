@@ -4,7 +4,7 @@ mod transport;
 use crate::{
     app_data,
     audit::Inspection,
-    batch::{Controls, Input, Placement, write_new},
+    batch::{Controls, Input, Placement, regular_file, write_new},
     hub, imaging,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -108,14 +108,7 @@ impl Listing {
         // Never reuse copies from the old WebP-negotiating downloader.
         let key =
             hub::hex(format!("original-v1\n{}\n{}\n{}", self.media_id, revision, url).as_bytes());
-        #[cfg(test)]
-        if let Some((_, root)) = &store.fixture {
-            return Ok(root.join(format!("{key}.image")));
-        }
-        Ok(app_data()?
-            .join("shopify")
-            .join(&store.domain)
-            .join(format!("{key}.image")))
+        Ok(store.cache_dir()?.join(format!("{key}.image")))
     }
     fn input(&self, store: &Store, path: PathBuf, sha256: String) -> Input {
         Input {
@@ -142,7 +135,7 @@ pub struct SyncImages<'a> {
     store: &'a Store,
     cdn: ureq::Agent,
     background: Option<[u8; 3]>,
-    seen: HashMap<PathBuf, Result<CachedInspection, String>>,
+    seen: HashMap<PathBuf, Result<(PathBuf, CachedInspection), String>>,
 }
 impl<'a> SyncImages<'a> {
     pub fn new(store: &'a Store, background: Option<[u8; 3]>) -> Self {
@@ -158,7 +151,7 @@ impl<'a> SyncImages<'a> {
         let path = row.cache_path(self.store)?;
         // Missing or broken uploads are per-photo errors. Exhausting network
         // retries is a failed refresh, even in a catalog with just one image.
-        let cached = match self.seen.entry(path.clone()) {
+        let (file, cached) = match self.seen.entry(path.clone()) {
             std::collections::hash_map::Entry::Occupied(v) => v.into_mut(),
             std::collections::hash_map::Entry::Vacant(v) => {
                 let result = self
@@ -173,7 +166,7 @@ impl<'a> SyncImages<'a> {
         .clone()
         .map_err(anyhow::Error::msg)?;
         Ok((
-            row.input(self.store, path, cached.sha256),
+            row.input(self.store, file, cached.sha256),
             cached.inspection,
         ))
     }
@@ -256,32 +249,37 @@ struct CachedInspection {
 }
 
 impl CachedInspection {
+    fn metadata(path: &std::path::Path) -> Option<Self> {
+        let info = path.with_extension("inspection.json");
+        let meta = fs::symlink_metadata(&info).ok()?;
+        if !meta.is_file() || meta.len() >= 16384 {
+            return None;
+        }
+        serde_json::from_slice(&fs::read(info).ok()?).ok()
+    }
     fn load(path: &std::path::Path, background: Option<[u8; 3]>) -> Result<Self> {
         let meta = fs::symlink_metadata(path)?;
         ensure!(
             meta.is_file() && meta.len() <= imaging::MAX_INPUT_BYTES,
             "Invalid cached image"
         );
+        // Decoding an arbitrary image cannot establish that it came from
+        // this listing. A lost checksum requires a fresh read from Shopify.
+        let cached = Self::metadata(path).context("Missing cached photo checksum")?;
         let sha256 = hub::digest(path)?;
-        let info = path.with_extension("inspection.json");
-        if fs::symlink_metadata(&info).is_ok_and(|m| m.is_file() && m.len() < 16384)
-            && let Ok(bytes) = fs::read(&info)
-            && let Ok(cached) = serde_json::from_slice::<Self>(&bytes)
+        ensure!(
+            cached.sha256 == sha256,
+            "Cached photo changed. Move the changed copy out of the cache and sync again."
+        );
+        let s = &cached.inspection;
+        let [w, h] = s.dimensions;
+        if w > 0
+            && h > 0
+            && s.bounds
+                .is_none_or(|[x, y, r, b]| x < r && r <= w && y < b && b <= h)
+            && (s.transparency || s.solid == background)
         {
-            ensure!(
-                cached.sha256 == sha256,
-                "Cached photo changed. Move the changed copy out of the cache and sync again."
-            );
-            let s = &cached.inspection;
-            let [w, h] = s.dimensions;
-            if w > 0
-                && h > 0
-                && s.bounds
-                    .is_none_or(|[x, y, r, b]| x < r && r <= w && y < b && b <= h)
-                && (s.transparency || s.solid == background)
-            {
-                return Ok(cached);
-            }
+            return Ok(cached);
         }
         let (inspection, measured) = Inspection::read_pinned(path, background)?;
         ensure!(measured == sha256, "Cached photo changed during inspection");
@@ -395,6 +393,13 @@ fn validate_cdn(raw: &str, shop: &str) -> Result<()> {
 }
 
 impl Store {
+    pub(crate) fn cache_dir(&self) -> Result<PathBuf> {
+        #[cfg(test)]
+        if let Some((_, root)) = &self.fixture {
+            return Ok(root.clone());
+        }
+        Ok(app_data()?.join("shopify").join(&self.domain))
+    }
     pub fn domain(&self) -> &str {
         &self.domain
     }
@@ -586,19 +591,32 @@ impl Store {
     ) -> Result<(Input, Inspection)> {
         ensure!(ctrl.ready(), "Sync stopped");
         let file = row.cache_path(self)?;
-        let cached = self.cached_photo(row, &file, cdn, ctrl, background)?;
+        let (file, cached) = self.cached_photo(row, &file, cdn, ctrl, background)?;
         Ok((row.input(self, file, cached.sha256), cached.inspection))
     }
     fn cached_photo(
         &self,
         row: &Listing,
-        file: &std::path::Path,
+        primary: &std::path::Path,
         cdn: &ureq::Agent,
         ctrl: &Controls,
         background: Option<[u8; 3]>,
-    ) -> Result<CachedInspection> {
-        if file.try_exists()? {
-            return CachedInspection::load(file, background);
+    ) -> Result<(PathBuf, CachedInspection)> {
+        // A changed local file may contain someone's work and may also be
+        // pinned by an older batch. Never overwrite, move or silently use it.
+        // A successful fresh read can be cached separately for future syncs.
+        let recovered = primary.with_extension("recovered.image");
+        let mut file = primary;
+        if regular_file(primary)? {
+            if let Ok(cached) = CachedInspection::load(primary, background) {
+                return Ok((primary.to_owned(), cached));
+            }
+            file = &recovered;
+        }
+        if regular_file(&recovered)? {
+            let cached = CachedInspection::load(&recovered, background)
+                .context("Both cached photos need attention. Move the changed copies out of the cache and sync again.")?;
+            return Ok((recovered, cached));
         }
         let url = row
             .url
@@ -637,6 +655,19 @@ impl Store {
                 sha256: hub::hex(&bytes),
                 inspection: measured,
             };
+            // If the image disappeared but its metadata survived, restore
+            // the old path only when it still identifies these exact bytes.
+            if CachedInspection::metadata(file).is_some_and(|m| m.sha256 != cache.sha256) {
+                ensure!(
+                    file == primary,
+                    "Cached copies differ from Shopify. Move the old copies out of the cache and sync again."
+                );
+                file = &recovered;
+                ensure!(
+                    CachedInspection::metadata(file).is_none_or(|m| m.sha256 == cache.sha256),
+                    "The saved recovery copy differs from Shopify. Check the cache before syncing again."
+                );
+            }
             ensure!(ctrl.ready(), "Sync stopped");
             if let Err(error) = write_new(file, |w| Ok(w.write_all(&bytes)?)) {
                 // Another Luxor window may have finished the same download.
@@ -647,11 +678,12 @@ impl Store {
                     return Err(error);
                 }
             }
-            // Inspection metadata is optional. A missing sidecar costs a decode.
+            // This read is already verified. Future syncs require the checksum
+            // before they can reuse a photo without downloading it again.
             let _ = write_new(&file.with_extension("inspection.json"), |w| {
                 Ok(serde_json::to_writer(w, &cache)?)
             });
-            return Ok(cache);
+            return Ok((file.to_owned(), cache));
         }
         bail!("Shopify image download failed after several attempts")
     }
@@ -773,7 +805,7 @@ fn pages(
 }
 
 #[cfg(test)]
-mod wire_tests;
+pub(crate) mod wire_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

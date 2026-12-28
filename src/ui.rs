@@ -45,7 +45,7 @@ pub fn launch(paths: Vec<PathBuf>, model: Option<String>, smoke_test: bool) -> R
         APP_NAME,
         options,
         Box::new(move |cc| {
-            let mut app = App::new(cc, paths, model);
+            let mut app = App::new(cc.egui_ctx.clone(), Prefs::load(), paths, model);
             if smoke_test {
                 app.test_frames = Some(4);
             } else if !app.busy()
@@ -198,10 +198,8 @@ struct App {
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, paths: Vec<PathBuf>, model: Option<String>) -> Self {
-        let ctx = cc.egui_ctx.clone();
+    fn new(ctx: Context, prefs: Prefs, paths: Vec<PathBuf>, model: Option<String>) -> Self {
         setup(&ctx);
-        let prefs = Prefs::load();
         let options = prefs.options(model);
         let mut app = Self {
             test_frames: None,
@@ -264,7 +262,7 @@ impl App {
     fn can_review(&self) -> bool {
         // A refresh only replaces the catalog. An open batch and its review
         // journal are independent and can still be compared and marked.
-        self.task.as_ref().is_none_or(|t| t.kind == Kind::Shop)
+        self.task.as_ref().is_none_or(|t| t.kind.is_shop())
     }
     fn selected(&self) -> usize {
         self.photos.iter().filter(|p| p.selected).count()
@@ -397,7 +395,7 @@ impl App {
                         ui.add_space(4.);
                         ui.horizontal(|ui| {
                             ui.add_space(3.);
-                            let syncing = self.task.as_ref().is_some_and(|t| t.kind == Kind::Shop);
+                            let syncing = self.task.as_ref().is_some_and(|t| t.kind.is_shop());
                             let (icon, text, color) = if syncing {
                                 (SYNC, "Syncing Shopify", MINT)
                             } else if self.sync_problem.is_some() {

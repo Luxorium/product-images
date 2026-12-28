@@ -6,6 +6,7 @@ use crate::{
     preset::{Format, Preset},
 };
 use anyhow::{Context, Result, bail, ensure};
+use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -264,6 +265,7 @@ pub struct Item {
 pub enum MaskSource {
     Model,
     Adapter,
+    Manual,
     Transparency,
     Frame,
 }
@@ -276,6 +278,7 @@ impl MaskSource {
         match self {
             Self::Model => "Model cutout",
             Self::Adapter => "Adapter cutout",
+            Self::Manual => "Hand-drawn mask",
             Self::Transparency => "Existing transparency",
             Self::Frame => "Background kept",
         }
@@ -354,17 +357,8 @@ fn write_result(
     Ok(expected)
 }
 
-fn process(
-    engine: &mut Engine,
-    folder: &Path,
-    job: &Manifest,
-    index: usize,
-    resume: bool,
-) -> Result<Item> {
-    let input = &job.inputs[index];
-    let (cutout, export) = item_paths(job, index);
-    let path = folder.join(&cutout);
-    let dest = folder.join(&export);
+pub(crate) fn source(job: &Manifest, index: usize) -> Result<RgbaImage> {
+    let input = job.inputs.get(index).context("Unknown batch input")?;
     let bytes = imaging::read_bytes(&input.path)?;
     let observed = hub::hex(&bytes);
     ensure!(
@@ -375,10 +369,20 @@ fn process(
         "Image changed since inspection. Restore the original before retrying, or recheck the catalog and start a new batch."
     );
     ensure!(
-        job.hashes[index].as_ref() == Some(&observed),
+        job.hashes.get(index).and_then(Option::as_ref) == Some(&observed),
         "Input changed after this batch started"
     );
-    let image = imaging::decode(&bytes)?.into_rgba8();
+    Ok(imaging::decode(&bytes)?.into_rgba8())
+}
+
+fn process(
+    engine: &mut Engine,
+    folder: &Path,
+    job: &Manifest,
+    index: usize,
+    resume: bool,
+) -> Result<Item> {
+    let image = source(job, index)?;
     let skipped = job.options.keep_alpha && image.pixels().any(|p| p[3] == 0);
     let mask_source = if skipped {
         MaskSource::Transparency
@@ -396,19 +400,36 @@ fn process(
     } else {
         engine.cutout(image)?
     };
-    let (output, mut geometry) = imaging::normalize(&subject, &job.preset)?;
+    save_result(folder, job, index, &subject, mask_source, resume)
+}
+
+fn save_result(
+    folder: &Path,
+    job: &Manifest,
+    index: usize,
+    subject: &RgbaImage,
+    mask_source: MaskSource,
+    resume: bool,
+) -> Result<Item> {
+    let (cutout, export) = item_paths(job, index);
+    let path = folder.join(&cutout);
+    let dest = folder.join(&export);
+    let (output, mut geometry) = imaging::normalize(subject, &job.preset)?;
     if mask_source != MaskSource::Frame {
-        geometry.check_mask(&subject, mask_source.inferred());
+        geometry.check_mask(
+            subject,
+            mask_source.inferred() || mask_source == MaskSource::Manual,
+        );
     }
     let cutout_sha256 = write_result(&path, resume, |f| {
-        imaging::encode(&subject, Format::Png, 100, f)
+        imaging::encode(subject, Format::Png, 100, f)
     })?;
     let export_sha256 = write_result(&dest, resume, |f| {
         imaging::encode(&output, job.preset.format, job.preset.quality, f)
     })?;
     Ok(Item {
         index,
-        input: input.clone(),
+        input: job.inputs[index].clone(),
         mask_source: Some(mask_source),
         geometry: Some(geometry),
         cutout: Some(cutout),
@@ -417,6 +438,50 @@ fn process(
         export_sha256: Some(export_sha256),
         error: None,
     })
+}
+
+/// Finish one failed photo without rerunning a model. Keep its failure in
+/// the journal and append the first successful result under the batch lock.
+pub(crate) fn manual(
+    folder: &Path,
+    job: &Manifest,
+    index: usize,
+    photo: &RgbaImage,
+) -> Result<Item> {
+    let _guard = lock(folder)?;
+    let path = folder.join("luxor-job.json");
+    ensure!(
+        regular_file(&path)? && serde_json::from_reader::<_, Manifest>(File::open(path)?)? == *job,
+        "Batch settings changed. Reopen the batch first."
+    );
+    for dir in ["cutouts", "normalized"] {
+        ensure!(
+            fs::symlink_metadata(folder.join(dir))?.is_dir(),
+            "Output directories cannot be links"
+        );
+    }
+    let previous = parse_report(folder, job, false)?;
+    ensure!(
+        previous
+            .items
+            .get(&index)
+            .is_some_and(|row| row.error.is_some()),
+        "This photo already has a result or is missing. Reopen the batch first."
+    );
+    crate::brush::Editor::verify(&source(job, index)?, photo)?;
+    ensure!(
+        photo.pixels().any(|p| p[3] == 0),
+        "Leave the background transparent. Use Keep background to save a full frame."
+    );
+    ensure!(
+        previous.trailing.is_none(),
+        "Interrupted batch report. Resume the batch before drawing a new mask."
+    );
+    let mut report = previous.append_to(folder)?;
+    let item = save_result(folder, job, index, photo, MaskSource::Manual, true)?;
+    writeln!(report, "{}", serde_json::to_string(&item)?)?;
+    report.sync_data()?;
+    Ok(item)
 }
 
 pub fn read_report(folder: &Path, job: &Manifest, verify: bool) -> Result<BTreeMap<usize, Item>> {

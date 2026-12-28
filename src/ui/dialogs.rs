@@ -797,9 +797,9 @@ impl App {
                     if ui.add_enabled_ui(!self.token.trim().is_empty(), |ui|
                         button(ui, LOCK, "Verify token & sync")
                     ).inner.clicked() {
-                        match store.renewed(std::mem::take(&mut *self.token)) {
-                            Ok(renewed) => self.sync(renewed),
-                            Err(e) => self.dialog_error = Some(e.to_string()),
+                        let token = std::mem::take(&mut *self.token);
+                        if let Err(e) = self.renew_admin(&store, token) {
+                            self.dialog_error = Some(e.to_string());
                         }
                     }
                 });
@@ -1394,7 +1394,7 @@ impl App {
             ),
             (
                 "4   Correct a mask",
-                "Use E to erase, R to restore and M to see hidden areas. Remove piece deletes a disconnected area. For straight edges choose Outline (P), click three or more corners, then erase, restore or keep the inside. Undo with Ctrl / Cmd + Z.",
+                "E erases, R restores and M changes the view. Remove piece deletes a disconnected area. Fill gap (G) restores an enclosed hole. Use Outline (P) or Trace box (B), drag corners, then erase, restore or keep the inside. Undo with Ctrl / Cmd + Z.",
             ),
             (
                 "5   Export approved images",

@@ -16,13 +16,13 @@ Visibility depends on sales channels and store settings. Drafts can be absent. *
 2. Obtain an [Admin API access token](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens) for this store. Eligible server-side apps can request [24-hour tokens](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens/client-credentials-grant).
 3. Choose **Admin catalog**, enter the store and token, then **Connect & sync**. Never paste passwords, client secrets or Storefront tokens. Keep credentials out of chat, screenshots and source files.
 
-Admin access lasts one session. After expiry, choose **Manage store → Renew Admin access**. Verify a new token while keeping the catalog open. Reconnect after restarting.
+Admin access lasts one session. After expiry, choose **Manage store → Renew Admin access**. Luxor switches tokens after a successful sync. If verification fails or you cancel, your previous session and refresh schedule stay in place. Reconnect after restarting.
 
 ## Sync and changes
 
-Luxor checks products and media every 15 minutes while open by default. Change the interval, disable it or choose **Sync now**. Allow space for full-size photos. Unchanged files are reused. Shopify’s [25,000-product limit](https://shopify.dev/docs/api/usage/limits) prevents a complete comparison of larger catalogs.
+Luxor checks products and media every 15 minutes while open. Change the interval, disable it or choose **Sync now**. Allow space for full-size photos. Unchanged files are reused. If a cached file changes or loses its checksum, Luxor downloads a separate copy. Sync stops at Shopify’s [25,000-product limit](https://shopify.dev/docs/api/usage/limits).
 
-**Manage store** shows the last completed sync, products without photos and changes since the first complete sync or **Mark changes as seen**. Refreshes preserve these changes and selections with unchanged files. **New or changed** finds additions, replacements and moves. Removed placements are counted separately. Comparison files contain hashed IDs, image checksums and positions. Published and Admin views have separate histories.
+**Manage store** shows the last sync, products without photos and changes since the first complete sync or **Mark changes as seen**. Selections persist for unchanged files. **New or changed** finds additions, replacements and moves. Removed placements are counted separately. Published and Admin histories store hashed IDs, checksums and positions separately.
 
 An interrupted refresh keeps the previous catalog. Stopping the first sync may leave a partial catalog. **Sync now** rechecks it. Temporary failures retry automatically during a sync. Check **Unavailable** for missing or unreadable uploads before clearing changes.
 

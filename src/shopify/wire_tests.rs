@@ -107,6 +107,51 @@ fn admin() -> Store {
     Store::new("example", "test-only-token".into()).unwrap()
 }
 
+// Exercise the desktop worker and timer against a real loopback connection.
+#[cfg(feature = "desktop")]
+pub(crate) fn admin_renewals() -> (Store, tempfile::TempDir, impl FnOnce()) {
+    let mut store = admin();
+    let (tmp, rx) = server(
+        &mut store,
+        vec![
+            list("1"),
+            picture(),
+            Reply(401, vec![]),
+            list("1"),
+            list("2"),
+            picture(),
+            list("2"),
+            Reply(401, vec![]),
+            Reply(401, vec![]),
+        ],
+    );
+    (store, tmp, move || {
+        for token in [
+            "test-only-token",
+            "",
+            "rejected",
+            "test-only-token",
+            "accepted",
+            "",
+            "accepted",
+            "accepted",
+            "rejected",
+        ] {
+            let req = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            if token.is_empty() {
+                assert!(req.first.starts_with("GET /cdn/"));
+                assert!(!req.headers.contains("shopify-access-token"));
+            } else {
+                assert!(req.first.starts_with("POST /admin/"));
+                assert!(
+                    req.headers
+                        .contains(&format!("x-shopify-access-token: {token}\r\n"))
+                );
+            }
+        }
+    })
+}
+
 #[test]
 fn admin_download_resync_and_local_export() {
     let mut store = admin();
@@ -184,6 +229,90 @@ fn admin_download_resync_and_local_export() {
         let text = fs::read_to_string(output.join(name)).unwrap();
         assert!(!text.contains("test-only-token") && !text.contains("cdn.shopify.com"));
     }
+}
+
+#[test]
+fn damaged_cache_is_retrieved_separately_and_shared_without_overwriting_user_bytes() {
+    let mut store = admin();
+    let (_tmp, rx) = server(&mut store, vec![list("v1"), picture(), picture()]);
+    let ctrl = Controls::default();
+    let rows = store.catalog(&ctrl, |_| {}).unwrap();
+    let first = store.download(&rows[0], &store.client(), &ctrl).unwrap();
+    let local_edit = picture_with_color(20).1;
+    fs::write(&first.path, &local_edit).unwrap();
+    let mut second = rows[0].clone();
+    second.product_id = "gid://shopify/Product/8".into();
+    let mut sync = SyncImages::new(&store, None);
+    let fresh = sync.check(&rows[0], &ctrl).unwrap().0;
+    let shared = sync.check(&second, &ctrl).unwrap().0;
+    assert_ne!(first.path, fresh.path);
+    assert_eq!(fresh.source_sha256, first.source_sha256);
+    assert_eq!(shared.path, fresh.path);
+    assert_ne!(shared.listing, fresh.listing);
+    assert_eq!(fs::read(&first.path).unwrap(), local_edit);
+    assert_eq!(fs::read(&fresh.path).unwrap(), picture().1);
+    assert_eq!(
+        store.download(&rows[0], &store.client(), &ctrl).unwrap(),
+        fresh
+    );
+    let requests: Vec<_> = rx.iter().collect();
+    assert_eq!(requests.len(), 3);
+    for request in &requests[1..] {
+        assert!(request.first.starts_with("GET /cdn/photo.png "));
+        assert!(!request.headers.contains("test-only-token"));
+    }
+    fs::write(&fresh.path, b"another edit").unwrap();
+    assert!(store.download(&rows[0], &store.client(), &ctrl).is_err());
+    assert_eq!(fs::read(&fresh.path).unwrap(), b"another edit");
+    assert_eq!(fs::read(&first.path).unwrap(), local_edit);
+}
+
+#[test]
+fn edited_valid_photo_with_missing_or_corrupt_metadata_cannot_replace_shopify() {
+    for corrupt in [false, true] {
+        let mut store = admin();
+        let (_tmp, rx) = server(&mut store, vec![list("v1"), picture(), picture()]);
+        let ctrl = Controls::default();
+        let rows = store.catalog(&ctrl, |_| {}).unwrap();
+        let get = || store.download(&rows[0], &store.client(), &ctrl).unwrap();
+        let original = get();
+        let metadata = original.path.with_extension("inspection.json");
+        if corrupt {
+            fs::write(&metadata, b"{").unwrap();
+        } else {
+            fs::remove_file(&metadata).unwrap();
+        }
+        let local = picture_with_color(22).1;
+        fs::write(&original.path, &local).unwrap();
+        let fresh = get();
+        assert_ne!(fresh.path, original.path);
+        assert_eq!(fresh.source_sha256, original.source_sha256);
+        assert_eq!(get(), fresh);
+        assert_eq!(fs::read(&original.path).unwrap(), local);
+        assert_eq!(rx.iter().count(), 3);
+    }
+}
+
+#[test]
+fn a_missing_cached_photo_can_only_be_restored_in_place_with_the_pinned_bytes() {
+    let mut store = admin();
+    let (_tmp, rx) = server(
+        &mut store,
+        vec![list("v1"), picture(), picture(), picture_with_color(99)],
+    );
+    let ctrl = Controls::default();
+    let rows = store.catalog(&ctrl, |_| {}).unwrap();
+    let get = || store.download(&rows[0], &store.client(), &ctrl).unwrap();
+    let first = get();
+    fs::remove_file(&first.path).unwrap();
+    assert_eq!(get(), first);
+    fs::remove_file(&first.path).unwrap();
+    let changed = get();
+    assert_ne!(first.source_sha256, changed.source_sha256);
+    assert_ne!(first.path, changed.path);
+    assert!(!first.path.exists());
+    assert_eq!(get(), changed);
+    assert_eq!(rx.iter().count(), 4);
 }
 
 #[test]

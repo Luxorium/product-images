@@ -85,6 +85,9 @@ impl Entry {
     pub fn inferred(&self) -> bool {
         self.item.mask_source.is_some_and(MaskSource::inferred)
     }
+    pub fn edited(&self) -> bool {
+        self.edit.is_some() || self.item.mask_source == Some(MaskSource::Manual)
+    }
     fn revision(&self, folder: &Path) -> PathBuf {
         folder.join(format!(
             "edit-{}-{}",
@@ -166,7 +169,11 @@ impl Entry {
         Ok(input)
     }
     pub fn editor(&self, folder: &Path, job: &Manifest) -> Result<Editor> {
-        let input = &self.item.input.path;
+        self.original(job)?;
+        let original = batch::source(job, self.item.index)?;
+        if self.item.error.is_some() {
+            return Ok(Editor::blank(original));
+        }
         let cutout = self.reuse(folder)?;
         let bytes = imaging::read_bytes(&cutout.path)?;
         ensure!(
@@ -175,12 +182,7 @@ impl Entry {
         );
         let mask = imaging::decode(&bytes)?.into_rgba8();
         drop(bytes);
-        let bytes = imaging::read_bytes(input)?;
-        ensure!(
-            job.hashes.get(self.item.index).and_then(Option::as_ref) == Some(&hub::hex(&bytes)),
-            "The original file has changed. Start another batch to edit it."
-        );
-        Editor::new(imaging::decode(&bytes)?.into_rgba8(), &mask)
+        Editor::new(original, &mask)
     }
     pub fn decide(&mut self, folder: &Path, mark: Mark, edit: Option<Edit>) -> Result<()> {
         if mark == Mark::Approved {
@@ -243,12 +245,18 @@ impl Entry {
         Ok(())
     }
     pub fn correct(&mut self, folder: &Path, job: &Manifest, photo: &RgbaImage) -> Result<()> {
+        self.original(job)?;
+        if self.item.error.is_some() {
+            self.item = batch::manual(folder, job, self.item.index, photo)?;
+            return Ok(());
+        }
+        Editor::verify(&batch::source(job, self.item.index)?, photo)?;
         let (result, mut geometry) = imaging::normalize(photo, &job.preset)?;
         geometry.check_mask(
             photo,
             self.item.mask_source.map_or_else(
                 || job.model.device.is_some() || job.options.adapter.is_some(),
-                MaskSource::inferred,
+                |s| s.inferred() || s == MaskSource::Manual,
             ),
         );
         let revision = std::time::SystemTime::now()
@@ -480,7 +488,7 @@ pub fn export_with_progress(
     // Prevent a second window changing a decision during export. Always verify
     // the currently approved revision instead of trusting the gallery snapshot.
     let _guard = lock(folder)?;
-    let (_, current) = open_locked(folder, false)?;
+    let (job, current) = open_locked(folder, false)?;
     ensure!(
         current.iter().filter(|r| r.mark == Mark::Approved).count() == selected.len(),
         "Approvals have changed. Reopen the batch before exporting."
@@ -506,6 +514,10 @@ pub fn export_with_progress(
     let total = selected.len();
     for (i, row) in selected.into_iter().enumerate() {
         ensure!(proceed(i, total), "Stopped");
+        // A local CLI import has no catalog inspection. The manifest still
+        // pins the bytes that produced this result, even if the source moved.
+        let row = &current[&row.item.index];
+        let source = row.original(&job)?;
         let src = row.export(folder).context("Missing approved result")?;
         ensure!(
             fs::symlink_metadata(&src)?.is_file(),
@@ -540,8 +552,8 @@ pub fn export_with_progress(
             serde_json::json!({"image":name.to_string_lossy(),"listing":row.item.input.listing,
             "other_listings":row.item.input.other_listings,
             "placements":placements,
-            "source_sha256":row.item.input.source_sha256,
-            "mask_source":row.item.mask_source,"corrected":row.edit.is_some(),"sha256":hash}),
+            "source_sha256":source.source_sha256,
+            "mask_source":row.item.mask_source,"corrected":row.edited(),"sha256":hash}),
         );
     }
     write_new(&dest.join("approved.json"), |f| {

@@ -1,7 +1,7 @@
 //! Changes remain visible across automatic refreshes until the user clears them.
 //! Only file hashes, hashed placement identifiers and gallery order go on disk.
 use super::work::Photo;
-use crate::{app_data, hub, shopify::Store};
+use crate::{hub, shopify::Store};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -49,10 +49,7 @@ type Snapshot = BTreeMap<String, Version>;
 
 fn file(store: &Store) -> Result<PathBuf> {
     let name = if store.admin() { "admin" } else { "published" };
-    Ok(app_data()?
-        .join("shopify")
-        .join(store.domain())
-        .join(format!("{name}-comparison.json")))
+    Ok(store.cache_dir()?.join(format!("{name}-comparison.json")))
 }
 
 fn write(path: &Path, rows: &[Photo], replace: bool) -> Result<()> {

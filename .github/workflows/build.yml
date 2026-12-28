@@ -28,7 +28,7 @@ jobs:
             target: linux-x64
           - os: windows-2025
             target: windows-x64
-          - os: macos-15
+          - os: macos-26
             target: macos-arm64
           - os: macos-15-intel
             target: macos-x64
@@ -38,6 +38,14 @@ jobs:
           persist-credentials: false
       - name: Rust
         run: rustup show active-toolchain
+      - name: Match the minimum macOS version of the packaged runtime
+        if: runner.os == 'macOS'
+        run: |
+          if [[ "${{ matrix.target }}" == "macos-arm64" ]]; then
+            echo "MACOSX_DEPLOYMENT_TARGET=14.0" >> "$GITHUB_ENV"
+          else
+            echo "MACOSX_DEPLOYMENT_TARGET=13.4" >> "$GITHUB_ENV"
+          fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.target }}

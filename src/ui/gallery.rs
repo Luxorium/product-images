@@ -104,7 +104,7 @@ pub(super) fn review_status(r: &Entry) -> State {
         Mark::Approved => State(GOOD, "Approved", GREEN, SEA),
         Mark::Pending if r.mask_warning() => State(WARNING, "Check mask", WARN, PEACH),
         Mark::Pending if r.warning() => State(WARNING, "Check result", WARN, PEACH),
-        Mark::Pending if r.edit.is_some() => State(EDIT, "Corrected", GREEN, SEA),
+        Mark::Pending if r.edited() => State(EDIT, "Corrected", GREEN, SEA),
         Mark::Pending => State(EYE, "To review", BLUE, ICE),
     }
 }
@@ -594,7 +594,7 @@ impl App {
                     Filter::Inferred => r.inferred(),
                     Filter::Enlarged => r.geometry().is_some_and(|g| g.scale > 1.),
                     Filter::Shared => r.item.input.listing_count() > 1,
-                    Filter::Edited => r.edit.is_some(),
+                    Filter::Edited => r.edited(),
                     Filter::Failed => r.item.error.is_some(),
                     _ => true,
                 }) && r.item.input.matches(&query)
@@ -647,7 +647,7 @@ impl App {
             .iter()
             .filter(|r| r.item.input.listing_count() > 1)
             .count();
-        let edited = self.rows.iter().filter(|r| r.edit.is_some()).count();
+        let edited = self.rows.iter().filter(|r| r.edited()).count();
         let pending = self.rows.len() - approved - failed - flagged;
         let running = self.task.as_ref().is_some_and(|t| t.kind == Kind::Batch);
         let summary = if running {

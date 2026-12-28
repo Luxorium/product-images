@@ -279,6 +279,7 @@ pub(super) enum Kind {
     Scan,
     Model,
     Shop,
+    RenewAdmin,
     Batch,
     Open,
     Export,
@@ -288,11 +289,15 @@ pub(super) enum Kind {
     Group,
 }
 impl Kind {
+    pub fn is_shop(self) -> bool {
+        matches!(self, Self::Shop | Self::RenewAdmin)
+    }
     pub fn can_stop(self) -> bool {
-        matches!(
-            self,
-            Self::Scan | Self::Batch | Self::Shop | Self::Group | Self::Model | Self::Export
-        )
+        self.is_shop()
+            || matches!(
+                self,
+                Self::Scan | Self::Batch | Self::Group | Self::Model | Self::Export
+            )
     }
 }
 pub(super) struct Task {
@@ -447,9 +452,18 @@ impl App {
         });
     }
     pub(super) fn sync(&mut self, store: Store) {
+        self.sync_catalog(store, Kind::Shop);
+    }
+    pub(super) fn renew_admin(&mut self, store: &Store, token: String) -> Result<()> {
+        self.sync_catalog(store.renewed(token)?, Kind::RenewAdmin);
+        Ok(())
+    }
+    fn sync_catalog(&mut self, store: Store, kind: Kind) {
         // Stream previews only onto a blank catalog. Keep a local selection
         // intact if a connection is cancelled after reading product metadata.
-        let initial = self.last_sync.is_none() && self.photos.is_empty();
+        // A candidate token must complete the entire refresh before adoption,
+        // even if the old session was stopped before the first photo arrived.
+        let initial = kind == Kind::Shop && self.last_sync.is_none() && self.photos.is_empty();
         let selected: HashMap<_, _> = if self
             .store
             .as_ref()
@@ -469,7 +483,7 @@ impl App {
             HashMap::new()
         };
         let preset = self.prefs.preset.clone();
-        self.start(Kind::Shop, "Connecting to Shopify…", move |w| {
+        self.start(kind, "Connecting to Shopify…", move |w| {
             let catalog = store.catalog_with_coverage(&w.ctrl, |n| {
                 w.message(format!(
                     "Reading product listings  ·  {}",
@@ -934,7 +948,7 @@ impl App {
                 self.retouch = None;
                 self.zoom = 1.;
                 self.pan = egui::Vec2::ZERO;
-                self.message = "Saved a new revision. Check it before approval.".into();
+                self.message = "Mask saved. Check the result before approval.".into();
             }
             Outcome::Reviewed(rows, mark, count) => {
                 self.rows = rows;
@@ -991,6 +1005,19 @@ impl App {
                     if let Err(e) = result.and_then(|out| self.finish(out)) {
                         let msg = format!("{e:#}");
                         let stopped = msg == "Stopped" || msg == "Sync stopped";
+                        if kind == Kind::RenewAdmin {
+                            // A failed verification belongs to the proposed
+                            // credential. Preserve the active session's status
+                            // and schedule, including an existing pause.
+                            self.message =
+                                "Admin access unchanged. Previous session retained.".into();
+                            if !stopped {
+                                self.error = Some(format!(
+                                    "Could not verify the new Admin token. The previous session and sync schedule are unchanged.\n\n{msg}"
+                                ));
+                            }
+                            break;
+                        }
                         if kind == Kind::Shop {
                             self.next_sync = None;
                             if self.store.is_some() && !stopped {
@@ -1118,6 +1145,83 @@ pub(super) fn show_folder(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admin_renewal_only_replaces_the_active_session_after_a_complete_sync() {
+        fn finish(app: &mut App) {
+            let start = Instant::now();
+            assert!(app.busy() && app.can_review());
+            while app.busy() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                app.events();
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let (store, tmp, check_requests) = crate::shopify::wire_tests::admin_renewals();
+        let mut app = App::new(egui::Context::default(), Prefs::default(), vec![], None);
+        app.sync(store.clone());
+        finish(&mut app);
+        assert!(app.error.is_none() && tmp.path().join("admin-comparison.json").is_file());
+        let next = app.next_sync.unwrap();
+        let last = app.last_sync;
+        app.photos[0].selected = true;
+        app.renew_admin(&store, "rejected".into()).unwrap();
+        finish(&mut app);
+        assert!(app.error.take().unwrap().contains("previous session"));
+        assert!(app.photos[0].selected && app.sync_problem.is_none());
+        assert_eq!((app.next_sync, app.last_sync), (Some(next), last));
+
+        // An already scheduled refresh still uses the original token.
+        app.next_sync = Some(Instant::now());
+        app.events();
+        finish(&mut app);
+        assert!(app.error.is_none() && app.photos[0].selected);
+        app.renew_admin(&store, "accepted".into()).unwrap();
+        finish(&mut app);
+        assert!(app.error.is_none() && app.photos[0].selected);
+        assert_eq!(app.photos[0].listing.as_ref().unwrap().revision, "2");
+        for _ in 0..2 {
+            app.next_sync = Some(Instant::now());
+            app.events();
+            finish(&mut app);
+        }
+        // The replacement eventually expires. A rejected renewal cannot
+        // unpause a connection or hide the last refresh error.
+        let problem = app.sync_problem.clone().unwrap();
+        assert!(app.next_sync.is_none());
+        let active = app.store.clone().unwrap();
+        app.renew_admin(&active, "rejected".into()).unwrap();
+        finish(&mut app);
+        assert_eq!(app.sync_problem, Some(problem));
+        assert!(app.next_sync.is_none() && app.photos[0].selected);
+        check_requests();
+    }
+
+    #[test]
+    fn cancelled_admin_renewal_preserves_the_pending_refresh() {
+        let mut app = App::new(egui::Context::default(), Prefs::default(), vec![], None);
+        app.store = Some(Store::new("example", "test-only-token".into()).unwrap());
+        let next = Instant::now() + Duration::from_secs(60);
+        app.next_sync = Some(next);
+        for message in [Some("Stopped"), Some("Sync stopped"), None] {
+            let (tx, rx) = mpsc::channel();
+            app.task = Some(Task {
+                kind: Kind::RenewAdmin,
+                ctrl: Controls::default(),
+                rx,
+            });
+            if let Some(text) = message {
+                tx.send(Event::Done(Box::new(Err(anyhow::Error::msg(text)))))
+                    .unwrap();
+            }
+            drop(tx);
+            app.events();
+            assert_eq!(app.next_sync, Some(next));
+            assert!(!app.busy() && app.store.is_some() && app.sync_problem.is_none());
+            assert_eq!(app.error.is_some(), message.is_none());
+        }
+    }
+
     #[test]
     fn model_and_sync_settings_survive_reload_without_trusted_programs_or_tokens() {
         let mut prefs: Prefs = serde_json::from_str(r#"{"source":"model.json"}"#).unwrap();

@@ -2,6 +2,7 @@ use image::{GrayImage, ImageFormat, Luma, Rgba, RgbaImage};
 use product_images::{
     audit::{Inspection, Status},
     batch::{self, Controls, Input, Job, MaskSource, Progress},
+    brush::Region,
     hub::{self, Reference},
     imaging::{self, bounds, normalize},
     model::{Engine, Options},
@@ -558,6 +559,33 @@ fn reprocessing_pins_the_original_even_for_local_files() {
 }
 
 #[test]
+fn approved_local_export_keeps_the_processed_hash_when_the_input_has_moved() {
+    let (tmp, job) = setup();
+    let dir = job.output.clone();
+    let source = job.inputs[0].path.clone();
+    let original = hub::digest(&source).unwrap();
+    assert!(job.inputs[0].source_sha256.is_none());
+    job.run(&Controls::default(), |_| {}).unwrap();
+    let (_, mut rows) = review::open(&dir).unwrap();
+    rows[0].decide(&dir, Mark::Approved, None).unwrap();
+    fs::remove_file(&source).unwrap();
+    let dest = review::export_approved(&dir, &rows, tmp.path()).unwrap();
+    let meta: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(dest.join("approved.json")).unwrap()).unwrap();
+    assert_eq!(meta.len(), 1);
+    assert_eq!(meta[0]["source_sha256"], original);
+    assert_eq!(
+        meta[0]["sha256"],
+        hub::digest(&dest.join(meta[0]["image"].as_str().unwrap())).unwrap()
+    );
+    assert!(
+        !meta[0]
+            .to_string()
+            .contains(&source.to_string_lossy().to_string())
+    );
+}
+
+#[test]
 fn approved_export_rechecks_newer_decisions_and_cleans_up_on_error() {
     let (tmp, job) = setup();
     let dir = job.output.clone();
@@ -638,6 +666,102 @@ fn identical_uploads_and_corrected_reuse_preserve_associations_and_source_pins()
     next.output = temp.path().join("tampered");
     let failed = next.run(&Controls::default(), |_| {}).unwrap();
     assert_eq!((failed.failed, failed.saved), (1, 0));
+}
+
+#[test]
+fn a_hand_drawn_mask_finishes_a_failed_photo_and_survives_resume_and_export() {
+    let (tmp, mut job) = setup();
+    let dir = job.output.clone();
+    let source = job.inputs[0].path.clone();
+    let mut original = group();
+    for p in original.pixels_mut() {
+        p[3] = 255;
+    }
+    original.save(&source).unwrap();
+    let hash = hub::digest(&source).unwrap();
+    job.inputs[0].source_sha256 = Some(hash.clone());
+    job.inputs[0].listing = Some("product / image".into());
+    let summary = job.run(&Controls::default(), |_| {}).unwrap();
+    assert_eq!((summary.failed, summary.saved), (1, 1));
+    let (manifest, mut rows) = review::open(&dir).unwrap();
+    let mut stale = rows[0].clone();
+    let mut editor = rows[0].editor(&dir, &manifest).unwrap();
+    assert!(editor.mask().as_raw().iter().all(|&v| v == 0));
+    assert_eq!(editor.original(), &original);
+    assert!(rows[0].decide(&dir, Mark::Approved, None).is_err());
+    assert!(rows[0].correct(&dir, &manifest, &editor.cutout()).is_err());
+    assert!(rows[0].correct(&dir, &manifest, &original).is_err());
+    for (l, t, r) in [(10., 10., 30.), (50., 50., 70.)] {
+        editor
+            .polygon(&[[l, t], [r, t], [r, 90.], [l, 90.]], Region::Restore)
+            .unwrap();
+    }
+    let pixels = editor.cutout();
+    assert_eq!(bounds(&pixels), Some([10, 10, 70, 90]));
+    rows[0].correct(&dir, &manifest, &pixels).unwrap();
+    let first = rows[0].export(&dir).unwrap();
+    assert!(rows[0].item.error.is_none() && rows[0].edited() && !rows[0].inferred());
+    assert_eq!(rows[0].mark, Mark::Pending);
+    assert_eq!(rows[0].item.mask_source, Some(MaskSource::Manual));
+    assert_eq!(rows[0].editor(&dir, &manifest).unwrap().cutout(), pixels);
+    assert!(stale.correct(&dir, &manifest, &pixels).is_err());
+    let report = fs::read_to_string(dir.join("report.jsonl")).unwrap();
+    assert_eq!(report.lines().count(), 3);
+    assert!(report.contains("Opaque image") && report.contains("manual"));
+    rows[0].decide(&dir, Mark::Approved, None).unwrap();
+    let resume = Job::resume_local(&dir)
+        .unwrap()
+        .run(&Controls::default(), |_| {})
+        .unwrap();
+    assert_eq!((resume.saved, resume.skipped, resume.failed), (2, 2, 0));
+    assert_eq!(
+        report,
+        fs::read_to_string(dir.join("report.jsonl")).unwrap()
+    );
+    let (_, mut loaded) = review::open(&dir).unwrap();
+    let dest = review::export_approved(&dir, &loaded, tmp.path()).unwrap();
+    let meta: serde_json::Value =
+        serde_json::from_slice(&fs::read(dest.join("approved.json")).unwrap()).unwrap();
+    assert_eq!(meta[0]["mask_source"], "manual");
+    assert_eq!(meta[0]["corrected"], true);
+    assert_eq!(meta[0]["listing"], "product / image");
+    assert_eq!(meta[0]["source_sha256"], hash);
+    assert_eq!(meta[0]["sha256"], hub::digest(&first).unwrap());
+    editor.undo();
+    loaded[0]
+        .correct(&dir, &manifest, &editor.cutout())
+        .unwrap();
+    assert_eq!(loaded[0].mark, Mark::Pending);
+    assert_ne!(loaded[0].export(&dir).unwrap(), first);
+    assert_eq!(hub::digest(&source).unwrap(), hash);
+}
+
+#[test]
+fn drawing_by_hand_cannot_bypass_pins_or_modify_original_pixels() {
+    let (_tmp, job) = setup();
+    let dir = job.output.clone();
+    let src = job.inputs[0].path.clone();
+    let original = RgbaImage::from_pixel(80, 100, Rgba([1, 2, 3, 255]));
+    original.save(&src).unwrap();
+    job.run(&Controls::default(), |_| {}).unwrap();
+    let (manifest, mut rows) = review::open(&dir).unwrap();
+    let mut pixels = original.clone();
+    pixels[(50, 40)][3] = 0;
+    let report = fs::read(dir.join("report.jsonl")).unwrap();
+    let mut wrong = pixels.clone();
+    wrong[(50, 40)][0] = 9;
+    assert!(rows[0].correct(&dir, &manifest, &wrong).is_err());
+    let mut fake = manifest.clone();
+    fake.preset.subject = Size::Longest(12);
+    assert!(rows[0].correct(&dir, &fake, &pixels).is_err());
+    fs::write(&src, b"changed").unwrap();
+    assert!(rows[0].editor(&dir, &manifest).is_err());
+    assert!(rows[0].correct(&dir, &manifest, &pixels).is_err());
+    let mut extra = group();
+    extra[(0, 0)][3] = 1;
+    assert!(rows[1].correct(&dir, &manifest, &extra).is_err());
+    assert_eq!(fs::read(dir.join("report.jsonl")).unwrap(), report);
+    assert_eq!(dir.join("cutouts").read_dir().unwrap().count(), 1);
 }
 
 #[test]

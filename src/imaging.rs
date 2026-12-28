@@ -1,4 +1,5 @@
 mod discarded;
+mod faded;
 use crate::preset::{Format, Preset, Upscale};
 use anyhow::{Context, Result, bail, ensure};
 use image::{
@@ -108,6 +109,7 @@ pub enum MaskIssue {
     Sparse,
     ComplexOutline,
     DiscardedRegion,
+    FadedEdge,
 }
 impl MaskIssue {
     fn text(self) -> &'static str {
@@ -129,6 +131,9 @@ impl MaskIssue {
             }
             Self::DiscardedRegion => {
                 "A large area was removed against a plain background. Compare the original for a missing product or box."
+            }
+            Self::FadedEdge => {
+                "Part of a broad edge fades into the background. Check the top and sides of the packaging."
             }
         }
     }
@@ -203,6 +208,9 @@ impl Geometry {
         }
         if predicted && discarded::possible_omission(mask) {
             flag(MaskIssue::DiscardedRegion);
+        }
+        if predicted && core > 0 && faded::possible_fade(mask, [left, top], &cols, &rows, core) {
+            flag(MaskIssue::FadedEdge);
         }
     }
 }
