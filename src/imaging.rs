@@ -1,3 +1,4 @@
+mod discarded;
 use crate::preset::{Format, Preset, Upscale};
 use anyhow::{Context, Result, bail, ensure};
 use image::{
@@ -106,6 +107,7 @@ pub enum MaskIssue {
     SoftMask,
     Sparse,
     ComplexOutline,
+    DiscardedRegion,
 }
 impl MaskIssue {
     fn text(self) -> &'static str {
@@ -124,6 +126,9 @@ impl MaskIssue {
             }
             Self::ComplexOutline => {
                 "Unusually complex outline. Check gaps, props and product groups."
+            }
+            Self::DiscardedRegion => {
+                "A large area was removed against a plain background. Compare the original for a missing product or box."
             }
         }
     }
@@ -195,6 +200,9 @@ impl Geometry {
         }
         if contour > 5 * 255 * (u64::from(w) + u64::from(h)) {
             flag(MaskIssue::ComplexOutline);
+        }
+        if predicted && discarded::possible_omission(mask) {
+            flag(MaskIssue::DiscardedRegion);
         }
     }
 }

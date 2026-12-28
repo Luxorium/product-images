@@ -1,6 +1,6 @@
 //! A review is local to one batch. Approvals, flags and edits never replace originals.
 use crate::{
-    batch::{self, Item, Manifest, MaskSource, write_new},
+    batch::{self, Item, Manifest, MaskSource, lock, regular_file, write_new},
     brush::Editor,
     hub,
     imaging::{self, Geometry},
@@ -64,6 +64,12 @@ impl From<Item> for Entry {
 }
 
 impl Entry {
+    #[cfg(feature = "desktop")]
+    pub(crate) fn source_hash<'a>(&'a self, job: Option<&'a Manifest>) -> Option<&'a str> {
+        job.and_then(|m| m.hashes.get(self.item.index))
+            .and_then(Option::as_deref)
+            .or(self.item.input.source_sha256.as_deref())
+    }
     pub fn geometry(&self) -> Option<&Geometry> {
         self.edit
             .as_ref()
@@ -272,23 +278,9 @@ impl Entry {
     }
 }
 
-// The same lock also excludes batch resume. Keep it separate from the journal:
-// recovery may replace the journal atomically, including on Windows.
-fn lock(folder: &Path) -> Result<File> {
-    let path = folder.join(".lock");
-    ensure!(fs::symlink_metadata(&path)?.is_file(), "Invalid batch lock");
-    let guard = File::open(path)?;
-    guard
-        .try_lock()
-        .context("Another window is using this batch")?;
-    Ok(guard)
-}
-
 fn log_path(folder: &Path) -> Result<PathBuf> {
     let path = folder.join("review.jsonl");
-    if path.try_exists()? {
-        ensure!(fs::symlink_metadata(&path)?.is_file(), "Invalid review log");
-    }
+    regular_file(&path)?;
     Ok(path)
 }
 
@@ -344,7 +336,7 @@ fn recover(
 
 pub fn open(folder: &Path) -> Result<(Manifest, Vec<Entry>)> {
     ensure!(
-        folder.join("luxor-job.json").is_file(),
+        regular_file(&folder.join("luxor-job.json"))?,
         "Pick a Luxor batch folder"
     );
     let _guard = lock(folder)?;

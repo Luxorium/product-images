@@ -27,6 +27,10 @@ pub(super) enum ModelChoice {
 }
 
 impl ModelChoice {
+    fn is_onnx(self) -> bool {
+        !matches!(self, Self::Adapter | Self::BuiltIn("alpha" | "frame"))
+    }
+
     const CHOICES: &[(Self, &'static str, &'static str)] = &[
         (
             Self::BuiltIn("birefnet-512"),
@@ -174,6 +178,7 @@ impl App {
         let Some(d) = self.dialog.clone() else { return };
         let (icon, name, width) = match &d {
             Dialog::Import => (IMAGES, "Add images", 475.),
+            Dialog::ReplaceCatalog(_, _) => (IMAGES, "Switch to local photos?", 468.),
             Dialog::Standards => (RULES, "Image standards", 544.),
             Dialog::Reuse => (STACK, "Reuse cutouts", 544.),
             Dialog::Reprocess => (SYNC, "Run again from inputs", 525.),
@@ -210,7 +215,15 @@ impl App {
                 ui.add_space(6.);
                 // The previous height of this modal can be much smaller than
                 // its new content, for example after disconnecting Shopify.
-                let max_height = (ctx.content_rect().height()-154.).max(250.);
+                // Keep the actions in reach when adding a token, opening an
+                // advanced model, or using a short laptop display.
+                let reserve = match d {
+                    Dialog::Connect if self.store.is_none() && !self.photos.is_empty() => 124.,
+                    Dialog::Connect | Dialog::Model | Dialog::Standards | Dialog::Reuse => 76.,
+                    _ => 0.,
+                };
+                let max_height = (ctx.content_rect().height()-154.-reserve).max(190.);
+                let mut model_valid = false;
                 ScrollArea::vertical().id_salt(name).min_scrolled_height(max_height).max_height(max_height).show(ui,|ui|{
                     ui.set_max_width(width-8.);
                     match &d{
@@ -222,8 +235,23 @@ impl App {
                             }else if pick(ui,"Sync a Shopify store",SHOP,"Check product listings in read-only mode"){self.modal(Dialog::Connect);}
                             if flat(ui,BOX,"Open the sample catalog").clicked(){self.scan(vec![],false,true);}
                         }
+                        Dialog::ReplaceCatalog(paths, demo)=>{
+                            ui.label("This replaces the current catalog view and clears its selections. Your files and batches stay on disk.");
+                            if let Some(store) = &self.store {
+                                ui.label(if store.admin() {
+                                    "The Admin session will end. You’ll need a token to reconnect."
+                                } else if self.prefs.public_store.as_deref() == Some(store.domain()) {
+                                    "Shopify sync will stop for this session. Your startup connection stays enabled."
+                                } else {
+                                    "Shopify sync will stop. You can reconnect at any time."
+                                });
+                            }
+                            if action_row(ui, IMAGES, if *demo {"Open sample catalog"} else {"Switch to local photos"}, true) {
+                                self.scan_local(paths.as_ref().clone(), false, *demo);
+                            }
+                        }
                         Dialog::Standards|Dialog::Reuse=>self.standard_form(ui),
-                        Dialog::Model=>self.model_form(ui),
+                        Dialog::Model=>model_valid=self.model_form(ui),
                         Dialog::Connect=>self.store_form(ui),
                         Dialog::Run=>self.run_form(ui),
                         Dialog::Reprocess=>self.reprocess_form(ui),
@@ -273,6 +301,14 @@ impl App {
                     }
                     if let Some(e)=&self.dialog_error{inline_error(ui,e);}
                 });
+                if self.dialog.as_ref()==Some(&d) {
+                    match d {
+                        Dialog::Connect=>self.store_actions(ui),
+                        Dialog::Standards|Dialog::Reuse=>self.standard_actions(ui),
+                        Dialog::Model=>self.model_actions(ui,model_valid),
+                        _=>{}
+                    }
+                }
             });
         if modal.should_close() && self.dialog.as_ref() == Some(&d) {
             self.dialog = None;
@@ -503,19 +539,21 @@ impl App {
             }
         });
         ui.label(muted("Rust trims transparent edges, keeps product groups together and scales them proportionally."));
-        let ok = p.bounds();
-        if let Err(e) = &ok {
+        if let Err(e) = p.bounds() {
             inline_error(ui, &e.to_string());
         }
-        if reuse {
-            if action_row(ui, STACK, "Create new batch", ok.is_ok()) {
+    }
+    fn standard_actions(&mut self, ui: &mut Ui) {
+        let valid = self.preset_draft.bounds().is_ok();
+        if self.dialog == Some(Dialog::Reuse) {
+            if action_row(ui, STACK, "Create new batch", valid) {
                 self.reuse();
             }
-        } else if action_row(ui, CHECK, "Apply standards", ok.is_ok()) {
+        } else if action_row(ui, CHECK, "Apply standards", valid) {
             self.change_preset(self.preset_draft.clone());
         }
     }
-    fn model_form(&mut self, ui: &mut Ui) {
+    fn model_form(&mut self, ui: &mut Ui) -> bool {
         ui.label(muted(
             "Choose how to isolate the subject. Normalization always runs in Rust.",
         ));
@@ -628,11 +666,7 @@ impl App {
                 _ => {}
             }
         }
-        let inference = !matches!(
-            self.model_kind,
-            ModelChoice::Adapter | ModelChoice::BuiltIn("alpha" | "frame")
-        );
-        if inference {
+        if self.model_kind.is_onnx() {
             ui.separator();
             pair(ui, "Run on", |ui| {
                 ComboBox::from_id_salt("device")
@@ -660,7 +694,7 @@ impl App {
                 );
             });
             if o.device != Device::Cpu {
-                ui.label(muted("Advanced: supply a compatible ONNX Runtime build and device drivers. Some operators may still use the CPU."));
+                ui.label(muted("Requires a compatible runtime and drivers. Check for CPU fallback with the product-images profile command."));
             }
             ui.checkbox(
                 &mut o.keep_alpha,
@@ -675,7 +709,10 @@ impl App {
             o.device = Device::Cpu;
             o.keep_alpha = false;
         }
-        if inference {
+        valid
+    }
+    fn model_actions(&mut self, ui: &mut Ui, valid: bool) {
+        if self.model_kind.is_onnx() {
             ui.add_space(8.);
             ui.separator();
             ui.horizontal_wrapped(|ui| {
@@ -705,8 +742,8 @@ impl App {
         if let Some(store) = self.store.clone() {
             ui.label(title(store.domain(), 17.));
             ui.label(muted(format!(
-                "{} images  ·  {}  ·  Read-only",
-                self.photos.len(),
+                "{}  ·  {}  ·  Read-only",
+                quantity(self.photos.len(), "image"),
                 if store.admin() {
                     "Admin catalog"
                 } else {
@@ -715,10 +752,10 @@ impl App {
             )));
             if let Some(c) = &self.coverage {
                 ui.label(muted(format!(
-                    "{} products  ·  {} unique media IDs  ·  {} products without photos",
-                    c.products,
-                    c.unique_media,
-                    c.without_images.len()
+                    "{}  ·  {}  ·  {} without photos",
+                    quantity(c.products, "product"),
+                    quantity(c.unique_media, "unique media ID"),
+                    quantity(c.without_images.len(), "product")
                 )));
                 if !c.without_images.is_empty() {
                     ui.collapsing("Products without photos", |ui| {
@@ -902,7 +939,10 @@ impl App {
                     Some(Instant::now() + Duration::from_secs(60 * self.prefs.interval_minutes));
             }
         }
+    }
+    fn store_actions(&mut self, ui: &mut Ui) {
         if let Some(store) = self.store.clone() {
+            ui.separator();
             ui.horizontal(|ui| {
                 if primary(ui, SYNC, "Sync now").clicked() {
                     self.sync(store);
@@ -927,7 +967,7 @@ impl App {
             });
         } else {
             if !self.photos.is_empty() {
-                ui.label(muted("Connecting replaces the current catalog view. Files and batches stay unchanged."));
+                ui.label(muted("Connecting replaces the catalog view and clears its selections. Your files and batches stay on disk."));
             }
             let enabled = Store::published(&self.shop_name)
                 .is_ok_and(|s| !self.admin_access || s.domain() != "mock.shop")
@@ -959,18 +999,25 @@ impl App {
             links += row.item.input.listing_count();
         }
         ui.label(title(
-            format!("{count} pending results  ·  {masks} new masks"),
+            format!(
+                "{}  ·  {}",
+                quantity(count, "pending result"),
+                quantity(masks, "new mask")
+            ),
             17.,
         ));
         if links > 0 {
-            ui.label(muted(format!("This decision covers {links} selected Shopify listing photos. Nothing will be published.")));
+            ui.label(muted(format!(
+                "This decision covers {}. Nothing will be published.",
+                quantity(links, "selected Shopify listing photo")
+            )));
         }
         if warnings > 0 {
             blurb(
                 ui,
                 WARNING,
                 &format!(
-                    "{warnings} selected results have warnings. Check the mask, framing and image detail before approval."
+                    "Results with warnings: {warnings}. Check the mask, framing and image detail before approval."
                 ),
             );
         }
@@ -1063,7 +1110,7 @@ impl App {
             ui.colored_label(
                 WARN,
                 format!(
-                    "Includes {} selections outside the current filter.",
+                    "Selected photos outside the current filter: {}",
                     hidden.len()
                 ),
             );
@@ -1205,9 +1252,9 @@ impl App {
             return;
         }
         ui.label(muted(format!(
-            "{} of {} listing photos",
+            "{} of {}",
             matches.len(),
-            input.listing_count()
+            quantity(input.listing_count(), "listing photo")
         )));
         let height = (ui.ctx().content_rect().height() - 336.).clamp(145., 425.);
         ScrollArea::vertical()
@@ -1343,7 +1390,7 @@ impl App {
             ),
             (
                 "3   Process and review",
-                "Select photos and press Ctrl / Cmd + Enter. Open a result and use ← / → to compare photos, A to approve and F to flag. Shift + A / F also advances. In Review, use the checkboxes to decide on a group. Shift-click to select a range. New masks shows every model or adapter cutout.",
+                "Select photos and press Ctrl / Cmd + Enter. In Review, choose Compare originals and sort by Check first or Most enlarged. New masks shows every model or adapter cutout. Open a result and use ← / → to navigate, A to approve and F to flag. Shift + A / F also advances. Shift-click checkboxes to select a range.",
             ),
             (
                 "4   Correct a mask",

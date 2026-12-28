@@ -83,6 +83,40 @@ pub fn write_new(path: &Path, write: impl FnOnce(&mut File) -> Result<()>) -> Re
     Ok(())
 }
 
+/// Return false only for an absent file. A dangling link is still a link.
+pub(crate) fn regular_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(info) => {
+            ensure!(
+                info.is_file(),
+                "Expected a regular file: {}",
+                path.display()
+            );
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Review, recovery and resume must all use the same lock. A copied batch
+/// may lack the hidden file. Recreate it exclusively; never truncate anything.
+pub(crate) fn lock(folder: &Path) -> Result<File> {
+    let path = folder.join(".lock");
+    let guard = if regular_file(&path)? {
+        File::open(&path).context("Cannot open the batch lock")?
+    } else {
+        File::create_new(&path).context(
+            "Cannot create the batch lock. Check folder permissions or reopen the batch.",
+        )?
+    };
+    ensure!(guard.metadata()?.len() == 0, "Invalid batch lock");
+    guard
+        .try_lock()
+        .context("Another window or process is using this batch")?;
+    Ok(guard)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Controls {
     pub cancel: Arc<AtomicBool>,
@@ -430,13 +464,9 @@ impl Report {
 fn parse_report(folder: &Path, job: &Manifest, verify: bool) -> Result<Report> {
     let mut parsed = Report::default();
     let report = folder.join("report.jsonl");
-    if !report.try_exists()? {
+    if !regular_file(&report)? {
         return Ok(parsed);
     }
-    ensure!(
-        fs::symlink_metadata(&report)?.is_file(),
-        "Refusing a symlinked report"
-    );
     let mut reader = BufReader::new(File::open(&report)?);
     let mut line = Vec::new();
     loop {
@@ -492,7 +522,10 @@ impl Job {
         crate::create_private_dir(folder, true)?;
         let lock_path = folder.join(".lock");
         if self.resume {
-            ensure!(metadata.is_file(), "Choose a previous job folder to resume");
+            ensure!(
+                regular_file(&metadata)?,
+                "Choose a previous job folder to resume"
+            );
         }
         // A failed or cancelled model download leaves only the lock. Permit
         // retrying there, without ever reusing an unrelated output folder.
@@ -508,17 +541,7 @@ impl Job {
         if !self.resume {
             empty()?;
         }
-        if let Ok(info) = fs::symlink_metadata(&lock_path) {
-            ensure!(info.is_file() && info.len() == 0, "Invalid batch lock");
-        }
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?;
-        lock.try_lock()
-            .context("Another process is using this output directory")?;
+        let _guard = lock(folder)?;
         if !self.resume {
             empty()?;
         }

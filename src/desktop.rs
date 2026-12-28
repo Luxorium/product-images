@@ -2,6 +2,9 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 fn main() {
+    // SAFETY: run at single-threaded startup, before the GUI or runtime starts.
+    // Match the command-line executable's ONNX Runtime privacy setting.
+    unsafe { std::env::set_var("ORT_DISABLE_TELEMETRY", "1") };
     if std::env::args_os()
         .nth(1)
         .is_some_and(|s| s == "--smoke-test")

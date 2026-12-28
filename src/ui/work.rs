@@ -4,6 +4,7 @@ use super::{
     changes::{Change, Changes},
     detail::Retouch,
     thumbs::Thumbs,
+    widgets::quantity,
 };
 use crate::{
     app_data,
@@ -398,6 +399,13 @@ impl App {
         self.ctx.request_repaint();
     }
     pub(super) fn scan(&mut self, paths: Vec<PathBuf>, append: bool, demo: bool) {
+        if self.store.is_some() || (demo && !self.photos.is_empty()) {
+            self.modal(Dialog::ReplaceCatalog(paths.into(), demo));
+            return;
+        }
+        self.scan_local(paths, append, demo);
+    }
+    pub(super) fn scan_local(&mut self, paths: Vec<PathBuf>, append: bool, demo: bool) {
         self.start_scan(append, move || {
             if demo {
                 sample_files()
@@ -463,7 +471,10 @@ impl App {
         let preset = self.prefs.preset.clone();
         self.start(Kind::Shop, "Connecting to Shopify…", move |w| {
             let catalog = store.catalog_with_coverage(&w.ctrl, |n| {
-                w.message(format!("Reading product listings  ·  {n} photos"))
+                w.message(format!(
+                    "Reading product listings  ·  {}",
+                    quantity(n, "photo")
+                ))
             })?;
             let listings = catalog.photos;
             let count = listings.len();
@@ -472,7 +483,7 @@ impl App {
                 w.send(Event::StoreStarted(store.clone()));
             }
             if count > 0 {
-                w.message(format!("Checking {count} listing photos…"));
+                w.message(format!("Checking {}…", quantity(count, "listing photo")));
             }
             inspect_catalog(
                 &store,
@@ -791,6 +802,10 @@ impl App {
                     format!("{name} loaded successfully. Try a few photos to check the results.");
             }
             Outcome::Local(rows, append) => {
+                ensure!(
+                    self.store.is_none() || rows.iter().any(Photo::eligible),
+                    "No readable local images. Your Shopify catalog is still connected."
+                );
                 if !append || self.store.is_some() {
                     self.photos.clear();
                 }
@@ -798,8 +813,8 @@ impl App {
                 let cleared = merge_local(&mut self.photos, rows);
                 self.catalog_opened();
                 self.message = format!(
-                    "Checked {} photos against your image standards",
-                    self.photos.len()
+                    "Checked {} against your image standards",
+                    quantity(self.photos.len(), "photo")
                 );
                 if cleared > 0 {
                     self.message.push_str(&format!(
@@ -813,23 +828,25 @@ impl App {
                     .as_ref()
                     .is_some_and(|s| s.domain() == store.domain());
                 let errors = rows.iter().filter(|row| !row.eligible()).count();
-                let lost = self
-                    .selected()
-                    .saturating_sub(rows.iter().filter(|r| r.selected).count());
+                let lost = if same {
+                    self.selected()
+                        .saturating_sub(rows.iter().filter(|r| r.selected).count())
+                } else {
+                    0
+                };
                 self.message = format!(
-                    "{} products  ·  {} photos synced  ·  {errors} unavailable",
-                    coverage.products,
-                    rows.len() - errors
+                    "{}  ·  {} synced  ·  {errors} unavailable",
+                    quantity(coverage.products, "product"),
+                    quantity(rows.len() - errors, "photo")
                 );
                 if lost > 0 {
-                    self.message.push_str(&format!(
-                        "  ·  {lost} selected photos changed or became unavailable"
-                    ));
+                    self.message
+                        .push_str(&format!("  ·  Changed or unavailable selections: {lost}"));
                 }
                 if !coverage.without_images.is_empty() {
                     self.message.push_str(&format!(
-                        "  ·  {} products without photos",
-                        coverage.without_images.len()
+                        "  ·  {} without photos",
+                        quantity(coverage.without_images.len(), "product")
                     ));
                 }
                 self.changes = match changes {
@@ -863,11 +880,12 @@ impl App {
                 }
             }
             Outcome::Opened(dir, manifest, rows) => {
-                self.message = format!("Loaded {} results", rows.len());
+                self.message = format!("Loaded {}", quantity(rows.len(), "result"));
                 let check = rows.iter().filter(|r| r.interrupted).count();
                 if check > 0 {
                     self.message.push_str(&format!(
-                        "  ·  Recovered an interrupted review. Check {check} results again."
+                        "  ·  Recovered an interrupted review. Check {} again.",
+                        quantity(check, "result")
                     ));
                 }
                 self.loaded(dir, *manifest, rows);
@@ -881,7 +899,7 @@ impl App {
                 let (manifest, rows) = review::open(&dir)?;
                 self.loaded(dir, manifest, rows);
                 self.message = format!(
-                    "{}  ·  {} of {} ready  ·  {} warnings  ·  {} failed",
+                    "{}  ·  {} of {} ready  ·  {} with warnings  ·  {} failed",
                     if s.stopped {
                         "Paused batch saved"
                     } else {
@@ -921,7 +939,10 @@ impl App {
             Outcome::Reviewed(rows, mark, count) => {
                 self.rows = rows;
                 self.review_selection = Default::default();
-                self.message = format!("{mark:?} {count} results. Decisions saved to this batch.");
+                self.message = format!(
+                    "{mark:?} {}. Decisions saved to this batch.",
+                    quantity(count, "result")
+                );
             }
             Outcome::Report(path) => {
                 self.message = format!("Catalog report saved to {}", path.display())

@@ -18,6 +18,12 @@ Extract `linux-x64.tar.gz` on a recent 64-bit distribution with Wayland or X11 a
 
 Compare the SHA-256 with the release's checksum file using `Get-FileHash` in PowerShell, `shasum -a 256` on macOS, or `sha256sum` on Linux.
 
+## Choose photos
+
+Try the six sample products offline. To bring in local photos, drop files or a folder on Catalog. Folders include subfolders. Click a photo and Shift-click another for a range of visible, available files. Filters keep earlier selections. In the batch confirmation, **Deselect hidden photos** limits the batch to visible matches.
+
+The circular arrow beside **Add images** rechecks local files. Replaced and missing files lose their selection. Use **Connect Shopify** to switch to a [store catalog](shopify.md).
+
 ## Data and updates
 
 **Help & shortcuts → Show local app data** opens local preferences, model downloads, sample products and the Shopify photo cache. Batch folders contain private file paths, product references, full-resolution cutouts and review decisions. Keep them private. Export approved images to make a separate set for sharing.

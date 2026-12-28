@@ -42,4 +42,4 @@ Choose **Local adapter** to run your own trusted executable. Luxor invokes `prog
 
 ## Acceleration
 
-Advanced users can set `ORT_DYLIB_PATH` to a trusted, absolute ONNX Runtime library path (API 22 or newer). CUDA, Core ML and Windows Vitis require compatible builds, hardware, models and drivers. XDNA 1 may need an authorized `LUXOR_VITIS_XCLBIN` and INT8 export. Check vendor profiling for actual device placement. These optional providers are experimental. Standard downloads use CPU inference.
+Standard downloads use CPU inference. CUDA, Core ML and Windows Vitis are experimental and need compatible hardware, drivers and models. Set `ORT_DYLIB_PATH` to a trusted absolute library path (ONNX Runtime API 22 or newer). For XDNA 1 use an INT8 CNN and set `LUXOR_VITIS_XCLBIN` to an authorized local X1 binary. Check for CPU fallback with [product-images profile](cli.md#check-the-inference-device) and the vendor profiler.

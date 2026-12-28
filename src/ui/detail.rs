@@ -445,13 +445,7 @@ impl App {
         self.zoom = 1.;
         self.pan = Vec2::ZERO;
     }
-    fn navigate(&mut self, n: usize, step: isize) {
-        let visible = self.review_indices();
-        let dest = if step < 0 {
-            visible.into_iter().rev().find(|&i| i < n)
-        } else {
-            visible.into_iter().find(|&i| i > n)
-        };
+    fn navigate(&mut self, dest: Option<usize>) {
         if let Some(i) = dest {
             self.detail = Some(i);
             self.reset_zoom();
@@ -464,15 +458,15 @@ impl App {
         }
         if advance {
             let visible = self.review_indices();
+            let after = self.review_order.position(&self.rows, &visible, n).after;
             let pending = |&i: &usize| {
                 i != n && self.rows[i].item.error.is_none() && self.rows[i].mark == Mark::Pending
             };
-            self.detail = visible
+            self.detail = visible[after..]
                 .iter()
+                .chain(&visible[..after])
                 .copied()
-                .filter(pending)
-                .find(|i| *i > n)
-                .or_else(|| visible.into_iter().find(pending));
+                .find(pending);
             self.reset_zoom();
         }
     }
@@ -518,11 +512,9 @@ impl App {
             None
         };
         let visible = self.review_indices();
-        let prev = visible.iter().any(|i| *i < n);
-        let next = visible.iter().any(|i| *i > n);
-        let index = visible
-            .iter()
-            .position(|i| *i == n)
+        let pos = self.review_order.position(&self.rows, &visible, n);
+        let index = pos
+            .current
             .map(|i| format!("{} / {}", i + 1, visible.len()))
             .unwrap_or_else(|| "Reviewed".into());
         TopBottomPanel::top("detail_header")
@@ -567,21 +559,25 @@ impl App {
                                 }
                             } else {
                                 if ui
-                                    .add_enabled_ui(next, |ui| tool(ui, NEXT, "Next (→)"))
+                                    .add_enabled_ui(pos.next.is_some(), |ui| {
+                                        tool(ui, NEXT, "Next (→)")
+                                    })
                                     .inner
                                     .clicked()
                                     || key(Key::ArrowRight)
                                 {
-                                    self.navigate(n, 1);
+                                    self.navigate(pos.next);
                                 }
                                 ui.label(title(index, 14.));
                                 if ui
-                                    .add_enabled_ui(prev, |ui| tool(ui, PREV, "Previous (←)"))
+                                    .add_enabled_ui(pos.previous.is_some(), |ui| {
+                                        tool(ui, PREV, "Previous (←)")
+                                    })
                                     .inner
                                     .clicked()
                                     || key(Key::ArrowLeft)
                                 {
-                                    self.navigate(n, -1);
+                                    self.navigate(pos.previous);
                                 }
                             }
                         });
@@ -740,12 +736,7 @@ impl App {
                 };
                 if split || failed {
                     let item = &self.rows[n].item;
-                    let hash = self
-                        .manifest
-                        .as_ref()
-                        .and_then(|m| m.hashes.get(item.index))
-                        .and_then(Option::as_deref)
-                        .or(item.input.source_sha256.as_deref());
+                    let hash = self.rows[n].source_hash(self.manifest.as_ref());
                     let tex = self.thumbs.get(&item.input.path, true, hash);
                     let mut r = area;
                     r.max.x = area.left() + w;

@@ -2,6 +2,7 @@ mod changes;
 mod detail;
 mod dialogs;
 mod gallery;
+mod order;
 mod thumbs;
 mod widgets;
 mod work;
@@ -70,6 +71,7 @@ enum Page {
 #[derive(Debug, Clone, PartialEq)]
 enum Dialog {
     Import,
+    ReplaceCatalog(std::sync::Arc<Vec<PathBuf>>, bool),
     Standards,
     Model,
     Connect,
@@ -171,6 +173,8 @@ struct App {
     listing_search: String,
     batch_label: String,
     review_selection: gallery::Selection,
+    review_order: order::OrderBy,
+    compare_pairs: bool,
     catalog_anchor: Option<usize>,
     photos: Vec<Photo>,
     rows: Vec<Entry>,
@@ -225,6 +229,8 @@ impl App {
             listing_search: String::new(),
             batch_label: String::new(),
             review_selection: gallery::Selection::default(),
+            review_order: order::OrderBy::default(),
+            compare_pairs: false,
             catalog_anchor: None,
             photos: vec![],
             rows: vec![],

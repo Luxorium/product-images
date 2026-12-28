@@ -293,6 +293,11 @@ pub fn checker(p: &Painter, rect: Rect, tile: f32) {
         }
     }
 }
+/// Count regular plurals in short status messages.
+pub fn quantity(n: usize, noun: &str) -> String {
+    format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
+}
+
 pub fn compact(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();

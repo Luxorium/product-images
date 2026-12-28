@@ -1,6 +1,6 @@
 # Connect Shopify
 
-Choose **Connect Shopify**. Paste `https://admin.shopify.com/store/your-shop/products/123`, enter `your-shop.myshopify.com`, or type `your-shop`. Check the displayed domain against **Settings → Domains**. Use the original Shopify address. Custom domains are unsupported.
+Choose **Connect Shopify**. Enter `your-shop`, `your-shop.myshopify.com`, or `https://admin.shopify.com/store/your-shop`. Check the domain against **Settings → Domains**. Use your original Shopify address.
 
 ![Shopify connection dialog](shopify.png)
 
@@ -8,7 +8,7 @@ Choose **Connect Shopify**. Paste `https://admin.shopify.com/store/your-shop/pro
 
 Use the [Storefront API](https://shopify.dev/docs/api/storefront/2026-10#tokenless-access) without signing in. For practice choose **Use Shopify’s demo store** and **Connect & sync**.
 
-Visibility depends on sales channels and store settings. Drafts can be absent. For automatic startup sync, enable **Connect to this published catalog at startup** in **Manage store**. This saves only the public domain for reconnecting.
+Visibility depends on sales channels and store settings. Drafts can be absent. **Manage store → Connect to this published catalog at startup** remembers only the domain for reconnecting.
 
 ## Admin catalog
 
@@ -20,19 +20,19 @@ Admin access lasts one session. After expiry, choose **Manage store → Renew Ad
 
 ## Sync and changes
 
-Luxor queries products and media every 15 minutes while open by default. Change the interval or disable it. **Sync now** refreshes immediately. Allow space for full-size photos from Shopify’s CDN. Luxor reuses unchanged files. At Shopify’s [25,000-product pagination limit](https://shopify.dev/docs/api/usage/limits) a full comparison is unavailable.
+Luxor checks products and media every 15 minutes while open by default. Change the interval, disable it or choose **Sync now**. Allow space for full-size photos. Unchanged files are reused. Shopify’s [25,000-product limit](https://shopify.dev/docs/api/usage/limits) prevents a complete comparison of larger catalogs.
 
 **Manage store** shows the last completed sync, products without photos and changes since the first complete sync or **Mark changes as seen**. Refreshes preserve these changes and selections with unchanged files. **New or changed** finds additions, replacements and moves. Removed placements are counted separately. Comparison files contain hashed IDs, image checksums and positions. Published and Admin views have separate histories.
 
-An interrupted refresh keeps the previous catalog. Temporary network failures retry during sync and again at the next scheduled refresh. After a manual stop, select **Sync now** to resume. Check **Unavailable** for missing or unreadable uploads before clearing changes.
+An interrupted refresh keeps the previous catalog. Stopping the first sync may leave a partial catalog. **Sync now** rechecks it. Temporary failures retry automatically during a sync. Check **Unavailable** for missing or unreadable uploads before clearing changes.
 
 **Meets standard** covers measurable properties of the downloaded file. **Needs processing** lists differences. **Check manually** covers unavailable or ambiguous images. The eye opens details. The download button saves a JSON audit.
 
 **All positions** filters first photos, other images and shared photos. Counts refer to listing placements.
 
-**Process shared images once** groups byte-identical uploads, even across media IDs. Turn it off for separate results. The catalog’s **Shared photos** filter uses the same media ID across products. In Review, **Shared** shows grouped results. Open a result and choose **Listings** to search all associated products. One decision covers every selected placement. `approved.json` includes product and media IDs, handles and positions. Check current positions before publishing.
+**Process shared images once** groups byte-identical uploads across media IDs. Turn it off for separate results. Catalog’s **Shared photos** uses media IDs shared across products. Review’s **Shared** shows grouped results. Choose **Listings** to search associated products. One decision covers every selected placement. `approved.json` includes IDs, handles and positions. Check positions before publishing.
 
-**Disconnect** ends the session and forgets this store’s startup connection. Cached photos stay on disk so batches can reopen. Luxor makes no changes to Shopify.
+Switching to local photos ends the session and clears selections after confirmation. An enabled startup connection stays enabled. **Disconnect** also forgets this store’s startup connection. The cache stays on disk so batches can reopen. Luxor leaves Shopify unchanged.
 
 ## Terminal
 

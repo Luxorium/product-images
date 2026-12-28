@@ -25,6 +25,16 @@ Input: PNG, JPEG, WebP, BMP, TIFF and GIF (first frame). Images are oriented and
 
 Output folders must be empty or new. Resume with the original command plus `--resume`. Processing logs failures per image, continues, then returns a nonzero status if any failed. After an interruption, Luxor preserves an incomplete final report fragment separately. Unconfirmed outputs are regenerated and reused only if the bytes match. A changed source, model, transform or completed output requires a new folder. Never edit a completed file in place.
 
+## Check the inference device
+
+```sh
+product-images profile --model birefnet-512 --device cpu ./photos/bottle.jpg
+```
+
+Use one opaque photo with a clear subject. This command runs one cutout and prints JSON without saving the photo. It reports the requested provider, observed ONNX compute events by provider, summed kernel durations and cutout time. The clock excludes model loading. Bounds are `[left, top, right, bottom]` in oriented source pixels, excluding right and bottom.
+
+The command fails if the runtime reports no compute events for the requested provider. A mixed report means some operations ran elsewhere. A fused node can represent many layers; event counts and durations cannot establish the fraction of work offloaded or the speedup. Confirm performance with vendor tools and representative batches.
+
 ## Build from source
 
 Use stable Rust 1.95+ with a native toolchain (Xcode tools on macOS, MSVC Build Tools and Windows SDK on Windows). Linux needs a C compiler, CMake, X11 or Wayland, OpenGL and an XDG file portal.

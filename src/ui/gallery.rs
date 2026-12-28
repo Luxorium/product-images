@@ -1,5 +1,6 @@
 use super::{
     App, Dialog, Filter, GalleryScope, Page,
+    order::OrderBy,
     thumbs::Thumbs,
     widgets::*,
     work::{Kind, Photo, history_title, show_folder},
@@ -157,7 +158,11 @@ impl App {
             .as_ref()
             .map(|s| {
                 let updates = self.changes.as_ref().map_or(0, |c| c.count());
-                let mut label = format!("{}  ·  {} photos", s.domain(), self.photos.len());
+                let mut label = format!(
+                    "{}  ·  {}",
+                    s.domain(),
+                    quantity(self.photos.len(), "photo")
+                );
                 if updates > 0 {
                     label.push_str(&format!("  ·  {updates} new or changed"));
                 }
@@ -167,7 +172,7 @@ impl App {
                 if self.photos.is_empty() {
                     "Local files and Shopify listings".into()
                 } else {
-                    format!("Local files  ·  {} photos", self.photos.len())
+                    format!("Local files  ·  {}", quantity(self.photos.len(), "photo"))
                 }
             });
         ui.horizontal(|ui| {
@@ -222,6 +227,12 @@ impl App {
             return;
         }
         self.settings_strip(ui);
+        if self.store.is_some() && self.last_sync.is_none() && !self.busy() {
+            ui.colored_label(
+                WARN,
+                "Partial catalog. Choose Sync now to check the remaining Shopify photos.",
+            );
+        }
         ui.add_space(6.);
         let prior = (self.filter, self.gallery_scope, self.search.clone());
         let mut counts = [0; 3];
@@ -380,55 +391,62 @@ impl App {
             return;
         }
         let mut action = None;
-        grid(ui, ("catalog", self.filter), &visible, |ui, n, rect| {
-            let photo = &self.photos[n];
-            let path = photo.input.as_ref().map(|i| i.path.as_path());
-            let caption = photo
-                .inspection
-                .as_ref()
-                .map(|v| {
-                    format!(
-                        "{} × {}  ·  {}",
-                        v.dimensions[0],
-                        v.dimensions[1],
-                        v.format.to_uppercase()
-                    )
-                })
-                .unwrap_or_else(|| "File unavailable".into());
-            let mut hint = if photo.audit.reasons.is_empty() {
-                "Matches the measurable image standards".into()
-            } else {
-                photo.audit.reasons.join("\n")
-            };
-            if let Some(listing) = &photo.listing {
-                hint = format!(
-                    "{}\nGallery position {} · Used by {} product(s)\n{}",
-                    listing.title, listing.position, listing.uses, hint
-                );
-            }
-            if let Some(change) = photo.change {
-                hint = format!("{}\n{hint}", change.label());
-            }
-            let cell = Cell {
-                title: photo.title(),
-                subtitle: photo
-                    .change
-                    .map_or(caption, |change| change.label().to_owned()),
-                photo: path,
-                digest: photo
-                    .input
+        grid(
+            ui,
+            ("catalog", self.filter),
+            false,
+            &visible,
+            |ui, n, rect| {
+                let photo = &self.photos[n];
+                let path = photo.input.as_ref().map(|i| i.path.as_path());
+                let caption = photo
+                    .inspection
                     .as_ref()
-                    .and_then(|i| i.source_sha256.as_deref()),
-                status: audit_status(photo),
-                selected: photo.selected,
-                hint,
-                review: false,
-                selectable: photo.eligible(),
-            };
-            if let Some(a) = cell.show(ui, n, rect, &mut self.thumbs) {
-                action = Some((n, a));
-            }
-        });
+                    .map(|v| {
+                        format!(
+                            "{} × {}  ·  {}",
+                            v.dimensions[0],
+                            v.dimensions[1],
+                            v.format.to_uppercase()
+                        )
+                    })
+                    .unwrap_or_else(|| "File unavailable".into());
+                let mut hint = if photo.audit.reasons.is_empty() {
+                    "Matches the measurable image standards".into()
+                } else {
+                    photo.audit.reasons.join("\n")
+                };
+                if let Some(listing) = &photo.listing {
+                    hint = format!(
+                        "{}\nGallery position {} · Used by {} product(s)\n{}",
+                        listing.title, listing.position, listing.uses, hint
+                    );
+                }
+                if let Some(change) = photo.change {
+                    hint = format!("{}\n{hint}", change.label());
+                }
+                let cell = Cell {
+                    title: photo.title(),
+                    subtitle: photo
+                        .change
+                        .map_or(caption, |change| change.label().to_owned()),
+                    photo: path,
+                    source: None,
+                    digest: photo
+                        .input
+                        .as_ref()
+                        .and_then(|i| i.source_sha256.as_deref()),
+                    status: audit_status(photo),
+                    selected: photo.selected,
+                    hint,
+                    review: false,
+                    selectable: photo.eligible(),
+                };
+                if let Some(a) = cell.show(ui, n, rect, &mut self.thumbs) {
+                    action = Some((n, a));
+                }
+            },
+        );
         if let Some((n, a)) = action
             && !self.busy()
         {
@@ -562,7 +580,8 @@ impl App {
 
     pub(super) fn review_indices(&self) -> Vec<usize> {
         let query = self.search.trim().to_lowercase();
-        self.rows
+        let mut ids: Vec<_> = self
+            .rows
             .iter()
             .enumerate()
             .filter(|(_, r)| {
@@ -581,7 +600,9 @@ impl App {
                 }) && r.item.input.matches(&query)
             })
             .map(|(i, _)| i)
-            .collect()
+            .collect();
+        self.review_order.sort(&self.rows, &mut ids);
+        ids
     }
     pub(super) fn mark(&mut self, n: usize, mark: Mark) -> bool {
         if !self.can_review() {
@@ -633,13 +654,8 @@ impl App {
             "Processing locally…".into()
         } else if !self.rows.is_empty() {
             format!(
-                "{} {}  ·  {approved} approved  ·  {flagged} flagged",
-                self.rows.len(),
-                if self.rows.len() == 1 {
-                    "result"
-                } else {
-                    "results"
-                }
+                "{}  ·  {approved} approved  ·  {flagged} flagged",
+                quantity(self.rows.len(), "result")
             )
         } else {
             "Compare, correct and approve your exports".into()
@@ -721,7 +737,7 @@ impl App {
             return;
         }
         ui.add_space(4.);
-        let previous = (self.filter, self.search.clone());
+        let previous = (self.filter, self.search.clone(), self.review_order);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 5.;
             for (f, label, n) in [
@@ -753,29 +769,54 @@ impl App {
                     response.on_hover_text("One processed photo used by multiple selected listings. Open it to see the products.");
                 }
             }
-            if ui.available_size_before_wrap().x < 240. {
+            if ui.available_size_before_wrap().x < 565. {
                 ui.end_row();
             }
             search(ui, &mut self.search);
+            ComboBox::from_id_salt("review-order")
+                .width(165.)
+                .selected_text(self.review_order.label())
+                .show_ui(ui, |ui| {
+                    for order in OrderBy::ALL {
+                        let choice = ui.selectable_value(&mut self.review_order, order, order.label());
+                        if order == OrderBy::Attention {
+                            choice.on_hover_text("Failures and interrupted reviews, mask warnings, new masks, then other warnings.");
+                        } else if order == OrderBy::Smallest {
+                            choice.on_hover_text("By the longest side of each native cutout before resizing.");
+                        }
+                    }
+                });
+            ui.checkbox(&mut self.compare_pairs, "Compare originals")
+                .on_hover_text("Show each original beside its result while scrolling.");
         });
         ui.add_space(4.);
-        let ids = if previous.0 == self.filter && previous.1 == self.search {
+        let ids = if previous.0 == self.filter
+            && previous.1 == self.search
+            && previous.2 == self.review_order
+        {
             ids
         } else {
             self.review_selection = Default::default();
             self.review_indices()
         };
+        let pending =
+            |row: &Entry| row.mark == Mark::Pending && !row.interrupted && row.item.error.is_none();
         let eligible: Vec<_> = ids
             .iter()
             .copied()
-            .filter(|&n| {
-                let row = &self.rows[n];
-                row.mark == Mark::Pending && !row.interrupted && row.item.error.is_none()
-            })
+            .filter(|&n| pending(&self.rows[n]))
             .collect();
-        self.review_selection
-            .rows
-            .retain(|i| eligible.binary_search(i).is_ok());
+        // The visible order can differ from batch order. A mask edit or
+        // recovered decision can also take a photo out of the active filter.
+        if !self.review_selection.rows.is_empty() {
+            let mut allowed = vec![false; self.rows.len()];
+            for &i in &eligible {
+                allowed[i] = true;
+            }
+            self.review_selection
+                .rows
+                .retain(|&i| allowed.get(i) == Some(&true));
+        }
         if !self.review_selection.rows.is_empty() {
             let count = self.review_selection.rows.len();
             ui.add_enabled_ui(!self.busy(), |ui| {
@@ -806,53 +847,67 @@ impl App {
         let Some(folder) = &self.folder else { return };
         let mut action = None;
         let can_review = self.can_review();
-        grid(ui, ("review", self.filter), &ids, |ui, n, rect| {
-            let row = &self.rows[n];
-            let path = row.export(folder);
-            let subtitle = row
-                .geometry()
-                .map(|g| format!("{} × {}  ·  {:.2}×", g.trimmed[0], g.trimmed[1], g.scale))
-                .unwrap_or_else(|| "View error".into());
-            let mut hint = row.item.error.clone().unwrap_or_else(|| {
-                let warnings = row
+        let paired = self.compare_pairs;
+        grid(
+            ui,
+            ("review", self.filter, self.review_order),
+            paired,
+            &ids,
+            |ui, n, rect| {
+                let row = &self.rows[n];
+                let path = row.export(folder);
+                let subtitle = row
                     .geometry()
-                    .map(|g| g.warnings.join("\n"))
-                    .unwrap_or_default();
-                if warnings.is_empty() {
-                    "Compare with the original".to_owned()
-                } else {
-                    warnings
+                    .map(|g| format!("{} × {}  ·  {:.2}×", g.trimmed[0], g.trimmed[1], g.scale))
+                    .unwrap_or_else(|| "View error".into());
+                let mut hint = row.item.error.clone().unwrap_or_else(|| {
+                    let warnings = row
+                        .geometry()
+                        .map(|g| g.warnings.join("\n"))
+                        .unwrap_or_default();
+                    if warnings.is_empty() {
+                        "Compare with the original".to_owned()
+                    } else {
+                        warnings
+                    }
+                });
+                if row.interrupted {
+                    hint = format!(
+                        "An interrupted review was recovered. Check this photo again.\n{hint}"
+                    );
                 }
-            });
-            if row.interrupted {
-                hint =
-                    format!("An interrupted review was recovered. Check this photo again.\n{hint}");
-            }
-            if let Some(source) = row.item.mask_source {
-                hint = format!("{}\n{hint}", source.label());
-            }
-            let links = row.item.input.listing_count();
-            if links > 1 {
-                hint = format!("Shared by {links} selected listings\n{hint}");
-            }
-            if row.edit.is_some() {
-                hint = format!("Edited mask\n{hint}");
-            }
-            let cell = Cell {
-                title: row.item.input.label.clone(),
-                subtitle,
-                photo: path.as_deref(),
-                digest: row.export_hash(),
-                status: review_status(row),
-                selected: self.review_selection.rows.contains(&n),
-                hint,
-                review: true,
-                selectable: eligible.binary_search(&n).is_ok() && can_review,
-            };
-            if let Some(a) = cell.show(ui, n, rect, &mut self.thumbs) {
-                action = Some((n, a));
-            }
-        });
+                if let Some(source) = row.item.mask_source {
+                    hint = format!("{}\n{hint}", source.label());
+                }
+                let links = row.item.input.listing_count();
+                if links > 1 {
+                    hint = format!("Shared by {links} selected listings\n{hint}");
+                }
+                if row.edit.is_some() {
+                    hint = format!("Edited mask\n{hint}");
+                }
+                let cell = Cell {
+                    title: row.item.input.label.clone(),
+                    subtitle,
+                    photo: path.as_deref(),
+                    source: paired.then(|| {
+                        (
+                            row.item.input.path.as_path(),
+                            row.source_hash(self.manifest.as_ref()),
+                        )
+                    }),
+                    digest: row.export_hash(),
+                    status: review_status(row),
+                    selected: self.review_selection.rows.contains(&n),
+                    hint,
+                    review: true,
+                    selectable: pending(row) && can_review,
+                };
+                if let Some(a) = cell.show(ui, n, rect, &mut self.thumbs) {
+                    action = Some((n, a));
+                }
+            },
+        );
         if let Some((n, a)) = action
             && self.can_review()
         {
@@ -974,18 +1029,23 @@ fn empty(ui: &mut Ui, heading: &str, body: &str) {
 
 fn grid(
     ui: &mut Ui,
-    id: (&str, Filter),
+    id: impl std::hash::Hash,
+    paired: bool,
     visible: &[usize],
     mut draw: impl FnMut(&mut Ui, usize, Rect),
 ) {
     let gap = 13.;
     let width = ui.available_width() - 12.;
-    let cols = ((width + gap) / 220.).floor().max(2.) as usize;
+    let min_width = if paired { 401. } else { 220. };
+    let cols = ((width + gap) / min_width).floor().max(1.) as usize;
     let w = (width - gap * (cols as f32 - 1.)) / cols as f32;
-    let h = (w * 0.85).min(268.) + 77.;
+    // On shorter displays keep a complete card, including its decision
+    // buttons, in view. Preserve enough space for the image and badges.
+    let h = ((w * if paired { 0.44 } else { 0.85 }).min(268.) + 77.)
+        .min((ui.available_height() - 2.).max(178.));
     ui.spacing_mut().item_spacing.y = gap;
     ScrollArea::vertical()
-        .id_salt(id)
+        .id_salt((id, paired))
         .auto_shrink([false, false])
         .show_rows(ui, h, visible.len().div_ceil(cols), |ui, rows| {
             for row in rows {
@@ -1012,6 +1072,7 @@ struct Cell<'a> {
     subtitle: String,
     photo: Option<&'a Path>,
     digest: Option<&'a str>,
+    source: Option<(&'a Path, Option<&'a str>)>,
     status: State,
     selected: bool,
     hint: String,
@@ -1027,14 +1088,57 @@ impl Cell<'_> {
         let p = ui.painter();
         let selected = self.selected;
         p.rect_filled(r, 13, WHITE);
-        let zone = Rect::from_min_max(r.min + vec2(7., 7.), r.max - vec2(7., 65.));
+        let mut zone = Rect::from_min_max(r.min + vec2(7., 7.), r.max - vec2(7., 65.));
+        if let Some((path, hash)) = self.source {
+            let mut original = zone;
+            original.max.x = zone.center().x - 3.;
+            zone.min.x = zone.center().x + 3.;
+            p.rect_filled(original, 9, SURFACE);
+            p.text(
+                pos2(original.left() + 39., original.top() + 18.),
+                Align2::LEFT_CENTER,
+                "Original",
+                display(13.),
+                MUTED,
+            );
+            if let Some(tex) = thumbs.get(path, false, hash) {
+                let mut area = original.shrink(5.);
+                area.min.y += 29.;
+                paint_texture(p, &tex, fit(area, tex.size_vec2()));
+            } else if thumbs.failed(path, false, hash) {
+                p.text(
+                    original.center(),
+                    Align2::CENTER_CENTER,
+                    "Original unavailable",
+                    FontId::proportional(13.),
+                    RED,
+                );
+            } else {
+                p.text(
+                    original.center(),
+                    Align2::CENTER_CENTER,
+                    PHOTO,
+                    symbols(29.),
+                    MUTED,
+                );
+            }
+        }
         p.rect_filled(zone, 9, Color32::from_rgb(240, 243, 242));
+        if self.source.is_some() {
+            p.text(
+                pos2(zone.left() + 10., zone.top() + 18.),
+                Align2::LEFT_CENTER,
+                "Result",
+                display(13.),
+                GREEN,
+            );
+        }
         let preview = self
             .photo
             .and_then(|path| thumbs.get(path, false, self.digest));
         if let Some(tex) = &preview {
             let mut product = zone.shrink(4.);
-            product.min.y += 24.;
+            product.min.y += if self.source.is_some() { 30. } else { 24. };
             paint_texture(p, tex, fit(product, tex.size_vec2()));
         } else {
             let failed = self

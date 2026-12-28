@@ -1,26 +1,28 @@
 # Review and correct a batch
 
-Each photo starts **To review**. The gallery scrolls through the results in input order. Search by filename, Shopify product, handle or ID. A grouped result can match any of its listings.
+Choose **Compare originals** in Review to see both photos as you scroll. Search by filename, Shopify product, handle or ID, including any listing in a group.
 
-In Catalog, click a photo and Shift-click another to select a range. This skips hidden and unavailable photos. Filters keep earlier selections. The batch confirmation counts hidden selections; **Deselect hidden photos** limits processing to visible matches. The circular arrow beside **Add images** rechecks local files. Replaced and missing files lose their selection. To compare again, restore the original file and choose **Retry preview**.
+**Check first** puts failures and interrupted reviews first, followed by mask warnings, new masks and other warnings. **Most enlarged** sorts by scale; **Smallest subject** uses the longest trimmed side before resizing. **Name A–Z** sorts by label. Sorting changes the review order only.
 
 ## Choose what to inspect first
 
-- **Failed**: open a card to read the reason. Restore missing files before using **Resume / retry**. For a different model, enlargement policy or source, start another batch.
-- **Check mask**: the crop may include a speck, clipped object or reflection. Check the gap between a bottle and its box before removing anything. Separate pieces can belong together.
+- **Failed**: open the card for the reason. Restore missing files before **Resume / retry**. A different model, policy or source needs a new batch.
+- **Check mask**: look for clipping, specks, reflections or missing packaging. A large area removed from a plain backdrop could be a second product. Separate pieces can belong together.
 - **New masks**: inspect every model or adapter result here, including those with no warnings. Look for missing parts, hands, text and background props.
-- **Enlarged**: compare native subject dimensions with the export. For example, a 700 px bottle in a 2000 px photograph needs over twice its original size to reach 1700 px. Look for a sharper original or select **Keep native size**.
+- **Enlarged**: a 700 px bottle in a 2000 px photo still needs over twice its native size to reach 1700 px. Look for a sharper original or select **Keep native size**.
 - **Shared**: open a result and choose **Listings**. One decision applies to all its selected placements.
 
 ## Compare and edit
 
-Open a card. Use **←** and **→** to move through the filtered results. Scroll over a detail to zoom and drag to pan. Check pale edges against **Dark**, then switch to **White** to look for dark fringes. Toggle **Show original** for more space.
+![Sample bottle before and after normalization](review.png)
+
+Open a card. **←** and **→** follow your filters and sort order. Scroll to zoom and drag to pan. Check edges against **Dark** and **White**. If a file is missing or changed, restore the original bytes and choose **Retry preview**.
 
 In **Edit mask**, press **M** to cycle the cutout, red overlay and grayscale mask. Use **E** to erase or **R** to restore pixels from the original. Adjust the radius with **[** and **]**. **Space + drag** moves the view. **Remove piece** erases one isolated region. Even a faint connecting pixel can join two areas. Undo with **Ctrl/Cmd+Z**, redo with **Ctrl/Cmd+Shift+Z**.
 
-For a box edge or a prop touching the product, choose **Outline** (**P**). Click at least three corners on the photo. Use **Backspace** to remove a point or **Esc** to clear the outline. **Erase inside** removes that area, **Restore inside** brings back original pixels and **Keep inside** removes everything outside the outline. Check every item in a set before using **Keep inside**. Each applied outline is one undo step.
+To fix a box edge, choose **Outline** (**P**) and click at least three corners. **Backspace** removes a point; **Esc** clears the outline. **Erase inside** removes that area, **Restore inside** brings back original pixels and **Keep inside** removes everything outside the outline. Include every item in a set. Each outline is one undo step.
 
-**Save revision** writes new files and returns the photo to pending review. **Original mask** returns to the first saved cutout. Your source files stay unchanged.
+**Save revision** writes new files and returns the photo to pending review. **Original mask** restores the first cutout.
 
 ## Decide and export
 

@@ -121,11 +121,12 @@ def smoke(binary, ort, gui):
     # Use absolute paths so the CLI cannot accidentally resolve resources from the source tree.
     env = dict(os.environ)
     env.pop("ORT_DYLIB_PATH", None)
+    env.pop("ORT_DISABLE_TELEMETRY", None)
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         if subprocess.check_output([binary, "--version"], text=True).strip() != "product-images " + VERSION:
             raise RuntimeError("Wrong release version")
-        for command in ("gui", "run", "audit", "preset", "fetch", "shopify"):
+        for command in ("gui", "run", "audit", "preset", "fetch", "shopify", "profile"):
             help_text = subprocess.check_output([binary, command, "--help"], text=True, encoding="utf-8")
             if command == "shopify":
                 assert help_text.count("--limit <") == 1 and "--limit-percent" in help_text
@@ -147,10 +148,20 @@ def smoke(binary, ort, gui):
         geometry = json.loads((folder / "ort-test/report.jsonl").read_text(encoding="utf-8"))["geometry"]
         if geometry["trimmed"] != [3, 6] or geometry["subject"] != [24, 48] or geometry["offset"] != [20, 8]:
             raise RuntimeError(f"Unexpected mask geometry: {geometry}")
+        scratch = folder / "profile temp"
+        scratch.mkdir()
+        isolated = dict(env, TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch))
+        profile = json.loads(subprocess.check_output(
+            [binary, "profile", "--model", folder, folder / "input.png"], env=isolated, timeout=60))
+        if (not profile["requested_provider_observed"] or profile["bounds"] != [5, 0, 8, 6]
+                or profile["providers"]["CPUExecutionProvider"]["kernel_events"] < 1):
+            raise RuntimeError(f"Unexpected runtime assignment: {profile}")
+        if (scratch / ".ses").exists() or list(scratch.glob("luxor-profile-*")):
+            raise RuntimeError("Unexpected telemetry session or retained profiling trace")
         if gui:
             run(binary, "gui", "--smoke-test", env=env, timeout=50)
     run("cargo", "test", "--release", "--locked", "--test", "pipeline", "native_onnx", "--",
-        "--ignored", "--exact", env=dict(env, ORT_DYLIB_PATH=str(ort)))
+        "--ignored", "--exact", env=dict(env, ORT_DYLIB_PATH=str(ort), ORT_DISABLE_TELEMETRY="1"))
 
 
 def main():

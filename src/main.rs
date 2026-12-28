@@ -3,8 +3,8 @@ use clap::{Args, Parser, Subcommand};
 use product_images::{
     audit::Inspection,
     batch::{self, Controls, Input, Job, Progress},
-    hub,
-    model::{Device, Options},
+    hub, imaging,
+    model::{Device, Options, profile},
     preset::{Anchor, Format, Preset, Size, Upscale, parse_color, parse_dimensions},
     shopify::{Store, inspect_catalog},
 };
@@ -86,6 +86,19 @@ enum Action {
         source: String,
         #[arg(long)]
         sha256: Option<String>,
+    },
+    /// Check which ONNX providers ran a cutout on one test photo. No photo is saved.
+    Profile {
+        /// Built-in ONNX model, local file, model directory or Hub reference.
+        #[arg(long, short)]
+        model: String,
+        #[arg(long)]
+        sha256: Option<String>,
+        #[arg(long, value_enum, default_value = "cpu")]
+        device: Device,
+        #[arg(long, default_value = "4")]
+        threads: usize,
+        photo: PathBuf,
     },
 }
 
@@ -184,6 +197,10 @@ impl Settings {
 }
 
 fn main() -> Result<()> {
+    // SAFETY: this is the first operation in the single-threaded executable,
+    // before the GUI, workers, or dynamically loaded runtime can read the
+    // environment. The ORT session API alone is too late for startup events.
+    unsafe { std::env::set_var("ORT_DISABLE_TELEMETRY", "1") };
     let cli = Cli::parse();
     match cli.action {
         #[cfg(feature = "desktop")]
@@ -202,6 +219,32 @@ fn main() -> Result<()> {
         Some(Action::Fetch { source, sha256 }) => {
             let model = hub::fetch(&source, sha256.as_deref(), &mut |msg| eprintln!("{msg}"))?;
             println!("{}", model.display());
+        }
+        Some(Action::Profile {
+            model,
+            sha256,
+            device,
+            threads,
+            photo,
+        }) => {
+            let options = Options {
+                model,
+                sha256,
+                device,
+                threads,
+                ..Default::default()
+            };
+            let result = profile(
+                &options,
+                imaging::read_image(&photo)?.into_rgba8(),
+                &mut |msg| eprintln!("{msg}"),
+            )?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            ensure!(
+                result.requested_provider_observed,
+                "No compute kernels were reported for {}. Check the runtime and model for CPU fallback.",
+                result.requested_provider
+            );
         }
         Some(Action::Preset { settings, output }) => {
             let preset = settings.resolve()?;

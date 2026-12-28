@@ -103,6 +103,16 @@ impl Thumbs {
     pub fn update(&mut self, ctx: &Context) {
         while let Ok((key, image)) = self.ready.try_recv() {
             self.loading.remove(&key);
+            // A detail view can discover that an already cached gallery file
+            // is missing or has changed. Retire both sizes until an explicit
+            // retry. Preserve other batches that pin a different digest.
+            if image.is_none() {
+                for (other, cached) in &mut self.cache {
+                    if key.path == other.path && key.digest == other.digest {
+                        cached.texture = None;
+                    }
+                }
+            }
             let large = key.size > 512;
             let texture =
                 image.map(|image| ctx.load_texture("preview", image, TextureOptions::LINEAR));
@@ -152,6 +162,32 @@ impl Thumbs {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_detail_invalidates_only_the_matching_thumbnail() {
+        use super::*;
+        let ctx = Context::default();
+        let path = Path::new("product.png");
+        let mut thumbs = Thumbs::new(&ctx);
+        let (tx, ready) = mpsc::channel();
+        thumbs.ready = ready;
+        for pin in ["old", "new"] {
+            tx.send((
+                Key::new(path, false, Some(pin)),
+                Some(egui::ColorImage::filled([2, 2], egui::Color32::WHITE)),
+            ))
+            .unwrap();
+        }
+        thumbs.update(&ctx);
+        assert!(thumbs.get(path, false, Some("old")).is_some());
+        tx.send((Key::new(path, true, Some("old")), None)).unwrap();
+        thumbs.update(&ctx);
+        assert!(thumbs.failed(path, false, Some("old")));
+        assert!(thumbs.failed(path, true, Some("old")));
+        thumbs.retry_failed();
+        assert!(!thumbs.failed(path, false, Some("old")));
+        assert!(thumbs.get(path, false, Some("new")).is_some());
+    }
+
     #[test]
     fn the_same_path_can_represent_two_distinct_catalog_versions() {
         let dir = tempfile::tempdir().unwrap();

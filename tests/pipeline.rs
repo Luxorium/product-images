@@ -96,6 +96,44 @@ fn mask_checks_distinguish_specks_from_a_product_group_without_editing_pixels() 
 }
 
 #[test]
+fn check_for_missing_packaging_only_on_predictions_with_a_plain_backdrop() {
+    use imaging::MaskIssue::DiscardedRegion;
+    let cutout = |keep_box: bool, shadow: bool, busy: bool| {
+        RgbaImage::from_fn(288, 192, |x, y| {
+            if (30..88).contains(&x) && (50..172).contains(&y) {
+                Rgba([0, 0, 0, 255])
+            } else if !shadow && (102..265).contains(&x) && (22..172).contains(&y) {
+                Rgba([30, 35, 80, if keep_box { 255 } else { 0 }])
+            } else if shadow && (40..110).contains(&x) && (65..188).contains(&y) {
+                Rgba([100, 100, 100, 0])
+            } else if busy && x < 140 {
+                Rgba([70, 100, 120, 0])
+            } else {
+                Rgba([255, 255, 255, 0])
+            }
+        })
+    };
+    let missing = cutout(false, false, false);
+    let (original, mut g) = normalize(&missing, &small()).unwrap();
+    g.check_mask(&missing, false);
+    assert!(!g.mask_issues.contains(&DiscardedRegion));
+    g.check_mask(&missing, true);
+    g.check_mask(&missing, true);
+    assert_eq!(g.mask_issues, [DiscardedRegion]);
+    assert_eq!(g.warnings.len(), 1);
+    assert_eq!(normalize(&missing, &small()).unwrap().0, original);
+    for image in [
+        cutout(true, false, false),
+        cutout(false, true, false),
+        cutout(false, false, true),
+    ] {
+        let (_, mut geometry) = normalize(&image, &small()).unwrap();
+        geometry.check_mask(&image, true);
+        assert!(!geometry.mask_issues.contains(&DiscardedRegion));
+    }
+}
+
+#[test]
 fn defaults_match_the_exact_export_standard() {
     let p = Preset::default();
     let (image, g) = normalize(&group(), &p).unwrap();
@@ -380,6 +418,58 @@ fn interrupted_review_preserves_edits_and_withholds_uncertain_approvals() {
 }
 
 #[test]
+fn a_copy_without_hidden_files_can_reopen_and_resume() {
+    let (_tmp, mut job) = setup();
+    let dir = job.output.clone();
+    let lock = dir.join(".lock");
+    job.clone().run(&Controls::default(), |_| {}).unwrap();
+    let (_, mut rows) = review::open(&dir).unwrap();
+    rows[0].decide(&dir, Mark::Approved, None).unwrap();
+    let journal = fs::read(dir.join("review.jsonl")).unwrap();
+    fs::remove_file(&lock).unwrap();
+    assert_eq!(review::open(&dir).unwrap().1[0].mark, Mark::Approved);
+    assert_eq!(lock.metadata().unwrap().len(), 0);
+    fs::remove_file(&lock).unwrap();
+    let report = fs::read(dir.join("report.jsonl")).unwrap();
+    job.resume = true;
+    let result = job.clone().run(&Controls::default(), |_| {}).unwrap();
+    assert_eq!((result.saved, result.skipped), (2, 2));
+    assert_eq!(fs::read(dir.join("report.jsonl")).unwrap(), report);
+    fs::write(&lock, b"unrelated").unwrap();
+    assert!(review::open(&dir).is_err());
+    assert!(job.run(&Controls::default(), |_| {}).is_err());
+    assert_eq!(fs::read(&lock).unwrap(), b"unrelated");
+    assert_eq!(fs::read(dir.join("review.jsonl")).unwrap(), journal);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_link_is_not_an_absent_batch_file() {
+    let (tmp, mut job) = setup();
+    let dir = job.output.clone();
+    job.clone().run(&Controls::default(), |_| {}).unwrap();
+    job.resume = true;
+    let dest = tmp.path().join("missing");
+    for name in ["review.jsonl", "report.jsonl", ".lock"] {
+        let path = dir.join(name);
+        let original = fs::read(&path).ok();
+        if original.is_some() {
+            fs::remove_file(&path).unwrap();
+        }
+        std::os::unix::fs::symlink(&dest, &path).unwrap();
+        assert!(review::open(&dir).is_err());
+        if name != "review.jsonl" {
+            assert!(job.clone().run(&Controls::default(), |_| {}).is_err());
+        }
+        assert!(!dest.exists());
+        fs::remove_file(&path).unwrap();
+        if let Some(bytes) = original {
+            fs::write(&path, bytes).unwrap();
+        }
+    }
+}
+
+#[test]
 fn a_second_window_cannot_revert_a_newer_review_or_race_a_resume() {
     let (_tmp, job) = setup();
     let dir = job.output.clone();
@@ -646,7 +736,7 @@ fn native_onnx() {
     let input = RgbaImage::from_fn(8, 8, |x, y| {
         Rgba([if x > 4 && y < 6 { 255 } else { 0 }, 120, 160, 255])
     });
-    let subject = engine.cutout(input).unwrap();
+    let subject = engine.cutout(input.clone()).unwrap();
     assert_eq!(bounds(&subject), Some([5, 0, 8, 6]));
     assert_eq!(subject[(5, 0)], Rgba([255, 120, 160, 255]));
     assert_eq!(subject[(0, 0)], Rgba([0, 120, 160, 0]));
@@ -655,13 +745,16 @@ fn native_onnx() {
         ..Default::default()
     };
     assert_eq!(opts.display_name(), "red");
+    let report = product_images::model::profile(&opts, input.clone(), &mut |_| {}).unwrap();
+    assert!(report.requested_provider_observed);
+    assert_eq!(report.bounds, [5, 0, 8, 6]);
+    assert!(report.providers["CPUExecutionProvider"].kernel_events > 0);
     let (_temp, mut job) = setup();
     job.options = Options {
         keep_alpha: true,
         ..opts.clone()
     };
-    let opaque = RgbaImage::from_fn(8, 8, |x, y| Rgba([subject[(x, y)][0], 120, 160, 255]));
-    opaque.save(&job.inputs[1].path).unwrap();
+    input.save(&job.inputs[1].path).unwrap();
     let folder = job.output.clone();
     let summary = job.run(&Controls::default(), |_| {}).unwrap();
     assert_eq!(summary.saved, 2);

@@ -1,10 +1,12 @@
 //! Common interface for existing transparency, local and Hub ONNX models, and an
 //! explicitly selected local executable that implements the mask protocol.
 mod onnx;
+mod profile;
 use crate::{hub, imaging, preset::Format};
 use anyhow::{Context, Result, bail, ensure};
 use clap::ValueEnum;
 use image::{GrayImage, RgbaImage};
+pub use profile::{Profile, ProviderStats, profile};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -218,6 +220,15 @@ impl Engine {
         ctrl: &crate::batch::Controls,
         progress: &mut dyn FnMut(String),
     ) -> Result<Self> {
+        Self::load_inner(options, ctrl, progress, None)
+    }
+
+    fn load_inner(
+        options: &Options,
+        ctrl: &crate::batch::Controls,
+        progress: &mut dyn FnMut(String),
+        trace: Option<&Path>,
+    ) -> Result<Self> {
         ensure!(ctrl.ready(), "Stopped");
         ensure!(
             (1..=64).contains(&options.threads),
@@ -375,7 +386,7 @@ impl Engine {
             );
         }
         ensure!(ctrl.ready(), "Stopped");
-        let network = onnx::Network::open(&location, card.transform, options)?;
+        let network = onnx::Network::open(&location, card.transform, options, trace)?;
         let transform_sha256 = Some(network.transform_hash()?);
         Ok(Self {
             inner: Source::Onnx(Box::new(network)),

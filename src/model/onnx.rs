@@ -103,13 +103,23 @@ impl Network {
             self.size,
         ))?))
     }
-    pub fn open(path: &Path, config: Option<Transform>, opt: &Options) -> Result<Self> {
+    pub fn open(
+        path: &Path,
+        config: Option<Transform>,
+        opt: &Options,
+        trace: Option<&Path>,
+    ) -> Result<Self> {
         let env = environment()?;
         let mut builder = Session::builder(&env)?
             .with_intra_threads(opt.threads)
             .map_err(|e| anyhow::anyhow!("Configuring threads: {e}"))?
             .with_intra_op_spinning(false)
             .map_err(|e| anyhow::anyhow!("Configuring CPU worker threads: {e}"))?;
+        if let Some(prefix) = trace {
+            builder = builder
+                .with_profiling(prefix)
+                .map_err(|e| anyhow::anyhow!("Enabling ONNX profiling: {e}"))?;
+        }
         let provider = match opt.device {
             // Large segmentation networks can have multi-gigabyte temporary
             // tensors. Return these after each pass instead of growing a pool.
@@ -192,6 +202,9 @@ impl Network {
             transform: settings,
             size,
         })
+    }
+    pub fn end_profile(&mut self) -> Result<PathBuf> {
+        Ok(self.session.end_profiling()?.into())
     }
     pub fn mask(&mut self, photo: &RgbaImage) -> Result<GrayImage> {
         let cfg = &self.transform;
