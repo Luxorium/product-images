@@ -9,4 +9,4 @@ The application source and original product illustrations are [MIT licensed](../
 
 Font licenses are under `assets` in the source. Release archives collect notices, dependency versions and source links under `licenses`.
 
-Optional downloads: the [BiRefNet Lite ONNX model card](https://huggingface.co/onnx-community/BiRefNet_lite-ONNX) lists MIT; [MODNet](https://huggingface.co/Xenova/modnet) lists Apache 2.0. Check model cards and upstream terms for your use. Other models, local programs and accelerator runtimes have separate terms.
+Optional downloads: the [BiRefNet Lite 512](https://huggingface.co/studioludens/birefnet-lite-512) and [BiRefNet Lite 1024](https://huggingface.co/onnx-community/BiRefNet_lite-ONNX) model cards list MIT; [MODNet](https://huggingface.co/Xenova/modnet) lists Apache 2.0. Check model cards and upstream terms for your use. Other models, local programs and accelerator runtimes have separate terms.

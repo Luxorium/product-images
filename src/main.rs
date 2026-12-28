@@ -6,7 +6,7 @@ use product_images::{
     hub,
     model::{Device, Options},
     preset::{Anchor, Format, Preset, Size, Upscale, parse_color, parse_dimensions},
-    shopify::{Store, SyncImages},
+    shopify::{Store, inspect_catalog},
 };
 use std::{
     io::{IsTerminal, Read, Write},
@@ -47,7 +47,7 @@ enum Action {
     },
     /// Read and audit a Shopify catalog. No listing changes. Prints one JSON object per photo.
     Shopify {
-        /// Store name or its myshopify.com domain. Use mock.shop for the public demo.
+        /// Store ID, myshopify.com domain or Shopify admin store URL. Use mock.shop for the demo.
         shop: String,
         /// Read an Admin access token from a pipe. Default: published products without a token.
         #[arg(long)]
@@ -91,7 +91,7 @@ enum Action {
 
 #[derive(Args, Default)]
 struct Inference {
-    /// alpha, frame, birefnet, modnet, local .onnx/model.json or hf://owner/model@revision/path.onnx
+    /// alpha, frame, birefnet-512, birefnet, modnet, local .onnx/model.json or hf://owner/model@revision/path.onnx
     #[arg(long, short, default_value = "alpha", conflicts_with = "adapter")]
     model: String,
     /// Explicitly trusted executable: program input.png mask.png
@@ -143,7 +143,7 @@ struct Settings {
     upscale: Option<Upscale>,
     /// Enlargement warning / hold threshold, in percent.
     #[arg(long)]
-    limit: Option<u32>,
+    limit_percent: Option<u32>,
 }
 
 impl Settings {
@@ -169,7 +169,7 @@ impl Settings {
         if let Some(v) = self.background {
             p.background = parse_color(&v)?;
         }
-        if let Some(v) = self.limit {
+        if let Some(v) = self.limit_percent {
             p.limit_percent = v;
         }
         p.margin = self.margin.unwrap_or(p.margin);
@@ -249,33 +249,51 @@ fn main() -> Result<()> {
                 Store::published(&shop)?
             };
             let mut pages = 0;
-            let listings = store.catalog(&ctrl, |_| pages += 1)?;
-            let mut images = SyncImages::new(&store, p.background);
+            let catalog = store.catalog_with_coverage(&ctrl, |_| pages += 1)?;
+            let listings = catalog.photos;
             let count = limit.unwrap_or(listings.len()).min(listings.len());
             eprintln!(
-                "{} catalog photos on {pages} product pages · reading {count}",
-                listings.len()
+                "{} products ({} without photos) · {} catalog photos on {pages} product pages · {} media IDs · reading {count}",
+                catalog.coverage.products,
+                catalog.coverage.without_images.len(),
+                listings.len(),
+                catalog.coverage.unique_media
             );
             let mut errors = 0;
             let mut stdout = std::io::stdout().lock();
-            for row in listings.iter().take(count) {
-                let mut result = serde_json::json!({"store":store.domain(),"product_id":row.product_id,
+            let metadata = |row: &product_images::shopify::Listing| {
+                serde_json::json!({"store":store.domain(),"product_id":row.product_id,
                     "media_id":row.media_id,"title":row.title,"handle":row.handle,"position":row.position,
-                    "revision":row.revision,"available":row.url.is_some()});
-                if !catalog_only {
-                    match images.check(row, &ctrl) {
-                        Ok((input, info)) => {
-                            result["audit"] = serde_json::to_value(info.compare(&p)?)?;
-                            result["input"] = serde_json::to_value(input)?;
-                            result["inspection"] = serde_json::to_value(info)?;
-                        }
-                        Err(e) => {
-                            errors += 1;
-                            result["error"] = format!("{e:#}").into();
-                        }
-                    }
+                    "first_photo":row.first_photo,"uses":row.uses,
+                    "revision":row.revision,"available":row.url.is_some()})
+            };
+            if catalog_only {
+                for row in &listings[..count] {
+                    writeln!(stdout, "{}", metadata(row))?;
                 }
-                writeln!(stdout, "{result}")?;
+            } else {
+                inspect_catalog(
+                    &store,
+                    &listings[..count],
+                    p.background,
+                    &ctrl,
+                    |_, row, checked| {
+                        let mut result = metadata(row);
+                        match checked {
+                            Ok((input, info)) => {
+                                result["audit"] = serde_json::to_value(info.compare(&p)?)?;
+                                result["input"] = serde_json::to_value(input)?;
+                                result["inspection"] = serde_json::to_value(info)?;
+                            }
+                            Err(e) => {
+                                errors += 1;
+                                result["error"] = format!("{e:#}").into();
+                            }
+                        }
+                        writeln!(stdout, "{result}")?;
+                        Ok(())
+                    },
+                )?;
             }
             ensure!(errors == 0, "{errors} photos could not be checked");
         }
@@ -315,6 +333,7 @@ fn main() -> Result<()> {
             };
             let result = job
                 .run(&Controls::default(), |event| match event {
+                    Progress::Started => {}
                     Progress::Message(text) => eprintln!("{text}"),
                     Progress::Item(item) => {
                         if let Some(err) = &item.error {
@@ -339,4 +358,42 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn all_subcommands_have_unambiguous_flags() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn shopify_count_and_enlargement_limit_are_independent() {
+        let cli = Cli::try_parse_from([
+            "product-images",
+            "shopify",
+            "mock.shop",
+            "--limit",
+            "3",
+            "--limit-percent",
+            "18",
+            "--catalog-only",
+        ])
+        .unwrap();
+        let Some(Action::Shopify {
+            limit,
+            settings,
+            catalog_only,
+            ..
+        }) = cli.action
+        else {
+            panic!("Expected the Shopify command")
+        };
+        assert_eq!(limit, Some(3));
+        assert_eq!(settings.resolve().unwrap().limit_percent, 18);
+        assert!(catalog_only);
+    }
 }

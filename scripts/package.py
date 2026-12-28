@@ -125,6 +125,10 @@ def smoke(binary, ort, gui):
         folder = Path(tmp)
         if subprocess.check_output([binary, "--version"], text=True).strip() != "product-images " + VERSION:
             raise RuntimeError("Wrong release version")
+        for command in ("gui", "run", "audit", "preset", "fetch", "shopify"):
+            help_text = subprocess.check_output([binary, command, "--help"], text=True, encoding="utf-8")
+            if command == "shopify":
+                assert help_text.count("--limit <") == 1 and "--limit-percent" in help_text
         sample = ROOT / "assets" / "perfume.png"
         dest = folder / "job"
         run(binary, "run", "--model", "alpha", "--output", dest, sample, env=env, timeout=90)

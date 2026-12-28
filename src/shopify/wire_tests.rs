@@ -26,9 +26,12 @@ fn list(version: &str) -> Reply {
     }}}))
 }
 fn picture() -> Reply {
+    picture_with_color(40)
+}
+fn picture_with_color(red: u8) -> Reply {
     let image = image::RgbaImage::from_fn(32, 32, |x, y| {
         if (8..24).contains(&x) && (4..28).contains(&y) {
-            image::Rgba([40, 120, 60, 255])
+            image::Rgba([red, 120, 60, 255])
         } else {
             image::Rgba([0; 4])
         }
@@ -83,10 +86,16 @@ fn server(store: &mut Store, replies: Vec<Reply>) -> (tempfile::TempDir, mpsc::R
             } else {
                 ""
             };
+            // Status zero simulates a dropped connection partway through a body.
+            let (code, length) = if code == 0 {
+                (200, body.len() + 1000)
+            } else {
+                (code, body.len())
+            };
             write!(
                 stream,
                 "HTTP/1.1 {code} Test\r\n{location}Content-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
+                length
             )
             .unwrap();
             stream.write_all(&body).unwrap();
@@ -194,6 +203,7 @@ fn storefront_media_pagination_uses_product_revision_and_removes_old_images() {
     let c = Controls::default();
     let rows = store.catalog(&c, |_| {}).unwrap();
     assert_eq!(rows.len(), 2);
+    assert!(rows[0].first_photo && !rows[1].first_photo);
     assert_eq!(rows[1].position, 3);
     assert_eq!(rows[1].revision, "revision-1");
     assert!(store.catalog(&c, |_| {}).unwrap().is_empty());
@@ -230,9 +240,62 @@ fn storefront_never_sends_admin_header() {
 }
 
 #[test]
+fn admin_gallery_and_products_without_photos_are_accounted_for() {
+    let mut store = admin();
+    let products = json_reply(json!({"data":{"products":{
+        "nodes":[
+            {"id":"gid://shopify/Product/1","title":"Video","handle":"video","media":{
+                "nodes":[{}],"pageInfo":{"hasNextPage":false}}},
+            {"id":"gid://shopify/Product/2","title":"Set","handle":"set","media":{
+                "nodes":[{}],"pageInfo":{"hasNextPage":true,"endCursor":"after-video"}}},
+            {"id":"gid://shopify/Product/3","title":"Empty","handle":"empty","media":{
+                "nodes":[],"pageInfo":{"hasNextPage":false}}}
+        ],"pageInfo":{"hasNextPage":false}
+    }}}));
+    let gallery = json_reply(json!({"data":{"product":{"media":{
+        "nodes":[{"id":"gid://shopify/MediaImage/8","updatedAt":"today","image":null}],
+        "pageInfo":{"hasNextPage":false}
+    }}}}));
+    let (_dir, rx) = server(&mut store, vec![products, gallery]);
+    let result = store
+        .catalog_with_coverage(&Controls::default(), |_| {})
+        .unwrap();
+    assert_eq!(result.coverage.products, 3);
+    assert_eq!(result.coverage.unique_media, 1);
+    assert_eq!(
+        result
+            .coverage
+            .without_images
+            .iter()
+            .map(|p| p.handle.as_str())
+            .collect::<Vec<_>>(),
+        ["video", "empty"]
+    );
+    assert_eq!(result.photos.len(), 1);
+    assert!(result.photos[0].first_photo && result.photos[0].url.is_none());
+    let requests: Vec<_> = rx.iter().collect();
+    assert_eq!(requests.len(), 2);
+    for r in &requests {
+        assert!(
+            r.headers
+                .contains("x-shopify-access-token: test-only-token")
+        );
+    }
+    let b: Value = serde_json::from_slice(&requests[1].body).unwrap();
+    assert_eq!(b["query"], MORE);
+    assert_eq!(
+        b["variables"],
+        json!({"product":"gid://shopify/Product/2","after":"after-video"})
+    );
+}
+
+#[test]
 fn shared_versioned_photos_download_once_and_keep_every_listing() {
     let mut store = Store::published("example").unwrap();
-    let (_dir, rx) = server(&mut store, vec![list("v1"), picture(), picture()]);
+    let (_dir, rx) = server(
+        &mut store,
+        vec![list("v1"), picture(), picture_with_color(80)],
+    );
     let c = Controls::default();
     let mut row = store.catalog(&c, |_| {}).unwrap().pop().unwrap();
     row.url = Some("https://cdn.shopify.com/picture.png?v=10".into());
@@ -251,6 +314,102 @@ fn shared_versioned_photos_download_once_and_keep_every_listing() {
     assert_eq!(grouped.len(), 2);
     assert_eq!(grouped[0].other_listings, vec![key]);
     assert_eq!(rx.iter().count(), 3);
+}
+
+#[test]
+fn parallel_audit_keeps_gallery_order_and_all_selected_references() {
+    let mut store = Store::published("sample").unwrap();
+    let image = |n| json!({"id":format!("gid://shopify/MediaImage/{n}"),"image":{"url":format!("https://cdn.shopify.com/{n}.png?v=1")}});
+    let product = |id, photos| json!({"id":format!("gid://shopify/Product/{id}"),"title":"Bottle","handle":format!("bottle-{id}"),"updatedAt":format!("revision-{id}"),"media":{"nodes":photos,"pageInfo":{"hasNextPage":false}}});
+    let page = json_reply(json!({"data":{"products":{"nodes":[
+        product(1,vec![json!({}),image(10),image(11)]),
+        product(2,vec![image(10),image(12)]),
+        product(3,vec![image(12),image(10)]),
+    ],"pageInfo":{"hasNextPage":false}}}}));
+    let (tmp, received) = server(
+        &mut store,
+        vec![
+            page,
+            picture(),
+            picture_with_color(60),
+            picture_with_color(80),
+        ],
+    );
+    let ctrl = Controls::default();
+    let catalog = store.catalog(&ctrl, |_| {}).unwrap();
+    assert_eq!(
+        catalog.iter().map(|x| x.uses).collect::<Vec<_>>(),
+        [3, 1, 3, 2, 2, 3]
+    );
+    assert!(catalog[0].first_photo && catalog[0].position == 2 && !catalog[1].first_photo);
+    let mut inputs = Vec::new();
+    inspect_catalog(&store, &catalog, None, &ctrl, |idx, item, result| {
+        let (input, inspection) = result?;
+        assert_eq!(inspection.bounds, Some([8, 4, 24, 28]));
+        assert_eq!(inputs.len(), idx);
+        assert_eq!(input.listing, Some(item.key()));
+        inputs.push(input);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(received.iter().count(), 4);
+    let inputs = crate::batch::group_shared(inputs);
+    assert_eq!(inputs.len(), 3);
+    assert_eq!(inputs[0].listing_count(), 3);
+    assert!(inputs[0].matches("bottle-3"));
+    assert!(!inputs[1].matches("bottle-3"));
+    assert_eq!(inputs[0].placements[2].position, 2);
+    assert!(!inputs[0].placements[2].first_photo);
+    assert!(inputs[0].placements[0].first_photo);
+    assert_eq!(inputs[0].placements[0].position, 2);
+    let output = tmp.path().join("batch");
+    Job {
+        inputs,
+        output: output.clone(),
+        preset: Preset {
+            canvas: [32, 32],
+            subject: Size::Longest(24),
+            ..Default::default()
+        },
+        options: Options::default(),
+        resume: false,
+    }
+    .run(&ctrl, |_| {})
+    .unwrap();
+    let (_, mut entries) = crate::review::open(&output).unwrap();
+    let reused = entries[0].reuse(&output).unwrap();
+    assert_eq!(reused.placements.len(), 3);
+    assert_eq!(reused.placements[1].handle, "bottle-2");
+    entries[0]
+        .decide(&output, crate::review::Mark::Approved, None)
+        .unwrap();
+    let dir = crate::review::export_approved(&output, &entries, tmp.path()).unwrap();
+    let approved: Vec<Value> =
+        serde_json::from_slice(&fs::read(dir.join("approved.json")).unwrap()).unwrap();
+    assert_eq!(approved.len(), 1);
+    assert_eq!(approved[0]["listing"], catalog[0].key());
+    assert_eq!(
+        approved[0]["other_listings"],
+        json!([catalog[2].key(), catalog[5].key()])
+    );
+    assert!(!approved[0].to_string().contains("cdn.shopify"));
+    assert!(!approved[0].to_string().contains("sample.myshopify.com"));
+    assert_eq!(approved[0]["placements"][1]["handle"], "bottle-2");
+    assert_eq!(approved[0]["placements"][2]["position"], 2);
+    let mut visits = 0;
+    let many: Vec<_> = catalog.into_iter().cycle().take(300).collect();
+    assert!(
+        inspect_catalog(&store, &many, None, &ctrl, |_, _, r| {
+            r?;
+            visits += 1;
+            if visits == 11 {
+                ctrl.cancel();
+            }
+            Ok(())
+        })
+        .is_err()
+    );
+    assert_eq!(visits, 11);
 }
 
 #[test]
@@ -308,6 +467,30 @@ fn rate_limit_and_cancellation() {
             .to_string()
             .contains("stopped")
     );
+}
+
+#[test]
+fn retries_interrupted_catalog_and_photo_bodies_without_caching_fragments() {
+    let mut store = admin();
+    let (_tmp, rx) = server(
+        &mut store,
+        vec![
+            Reply(0, b"{\"data\":".to_vec()),
+            list("v1"),
+            Reply(0, picture().1[..15].to_vec()),
+            picture(),
+        ],
+    );
+    let ctrl = Controls::default();
+    let catalog = store.catalog(&ctrl, |_| {}).unwrap();
+    let input = store.download(&catalog[0], &store.client(), &ctrl).unwrap();
+    assert_eq!(fs::read(&input.path).unwrap(), picture().1);
+    let sent = rx.iter().collect::<Vec<_>>();
+    assert_eq!(sent.len(), 4);
+    assert_eq!(sent[0].body, sent[1].body);
+    for (n, req) in sent.iter().enumerate() {
+        assert_eq!(req.headers.contains("test-only-token"), n < 2);
+    }
 }
 
 #[test]

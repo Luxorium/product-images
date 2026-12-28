@@ -78,6 +78,110 @@ pub struct Geometry {
     pub canvas: [u32; 2],
     pub scale: f64,
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mask_issues: Vec<MaskIssue>,
+}
+
+/// Review hints only. No component, including a faint one, is removed by these checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskIssue {
+    SourceEdge,
+    StrayPixels,
+    SoftMask,
+    Sparse,
+    ComplexOutline,
+}
+impl MaskIssue {
+    fn text(self) -> &'static str {
+        match self {
+            Self::SourceEdge => {
+                "Mask touches the edge of the source. Check for clipping or leftover background."
+            }
+            Self::StrayPixels => {
+                "A few pixels extend the crop. Check for stray marks, shadows or reflections."
+            }
+            Self::SoftMask => {
+                "Large translucent area. Check glass, faint detail and leftover shadows."
+            }
+            Self::Sparse => {
+                "Little of the image is visible. Check for missing items or distant specks."
+            }
+            Self::ComplexOutline => {
+                "Unusually complex outline. Check gaps, props and product groups."
+            }
+        }
+    }
+}
+
+impl Geometry {
+    /// Measure the unscaled, oriented cutout. Compare each alpha-bound edge with
+    /// the edge after ignoring at most 0.1% of solid pixels on that side. Marginal
+    /// counts include every object, so a second bottle need not be connected.
+    pub fn check_mask(&mut self, mask: &RgbaImage, predicted: bool) {
+        let Some([left, top, right, bottom]) = bounds(mask) else {
+            return;
+        };
+        let [w, h] = [right - left, bottom - top];
+        let mut flag = |issue: MaskIssue| {
+            if !self.mask_issues.contains(&issue) {
+                self.mask_issues.push(issue);
+                self.warnings.push(issue.text().to_owned());
+            }
+        };
+        if predicted && (left == 0 || top == 0 || right == mask.width() || bottom == mask.height())
+        {
+            flag(MaskIssue::SourceEdge);
+        }
+        let mut cols = vec![0u32; w as usize];
+        let mut rows = vec![0u32; h as usize];
+        let mut core = 0u64;
+        let mut soft = 0u64;
+        let mut contour = 0u64;
+        let mut previous = vec![0u8; w as usize];
+        for (y, row) in rows.iter_mut().enumerate() {
+            let mut last = 0u8;
+            for (x, col) in cols.iter_mut().enumerate() {
+                let a = mask.get_pixel(left + x as u32, top + y as u32)[3];
+                if a >= 128 {
+                    *row += 1;
+                    *col += 1;
+                    core += 1;
+                }
+                if (20..235).contains(&a) {
+                    soft += 1
+                }
+                contour += u64::from(a.abs_diff(last)) + u64::from(a.abs_diff(previous[x]));
+                previous[x] = a;
+                last = a;
+            }
+            contour += u64::from(last);
+        }
+        contour += previous.into_iter().map(u64::from).sum::<u64>();
+        let longest = w.max(h);
+        let fringe = |v: &[u32]| {
+            let guard = (longest * 4 / 100).max(5) as usize;
+            if guard >= v.len() {
+                return false;
+            }
+            let thin = |i: &[u32]| i.iter().copied().map(u64::from).sum::<u64>() * 1000 <= core;
+            thin(&v[..guard]) || thin(&v[v.len() - guard..])
+        };
+        if core > 0 && (fringe(&cols) || fringe(&rows)) {
+            flag(MaskIssue::StrayPixels);
+        }
+        if core == 0 || (soft * 1000 > core * 85 && (longest >= 160 || soft * 4 > core)) {
+            flag(MaskIssue::SoftMask);
+        }
+        if core * 6 < u64::from(w) * u64::from(h)
+            || (predicted && core * 140 < u64::from(mask.width()) * u64::from(mask.height()))
+        {
+            flag(MaskIssue::Sparse);
+        }
+        if contour > 5 * 255 * (u64::from(w) + u64::from(h)) {
+            flag(MaskIssue::ComplexOutline);
+        }
+    }
 }
 
 /// Resample premultiplied color to avoid bleeding the old background into glass or soft edges.
@@ -177,6 +281,7 @@ pub fn normalize(cutout: &RgbaImage, p: &Preset) -> Result<(RgbaImage, Geometry)
             canvas: p.canvas,
             scale: longest([sw, sh]) as f64 / longest(trimmed) as f64,
             warnings,
+            mask_issues: Vec::new(),
         },
     ))
 }

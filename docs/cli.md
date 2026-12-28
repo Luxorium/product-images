@@ -7,7 +7,7 @@ Run `product-images` with no arguments for the desktop, or `product-images --hel
 product-images audit ./photos
 
 # Use local inference. The first run downloads verified weights.
-product-images run --model birefnet --keep-alpha --output ./batch-1 ./photos
+product-images run --model birefnet-512 --keep-alpha --output ./batch-1 ./photos
 
 # Reuse native cutouts and make smaller thumbnails with a white background.
 product-images run --model alpha --canvas 800x800 --fill 90 \
@@ -16,12 +16,14 @@ product-images run --model alpha --canvas 800x800 --fill 90 \
 
 # Save a preset. Specify --preset for audit or run.
 product-images preset --canvas 1600x2000 --fit 1450x1800 \
-  --vertical end --margin 80 --upscale hold --limit 10 shop.json
+  --vertical end --margin 80 --upscale hold --limit-percent 10 shop.json
 ```
+
+The CLI defaults to `--model alpha` for existing cutouts. Use `birefnet-512` for the desktop default or `birefnet` for the higher-memory 1024 px model. `--keep-alpha` skips inference for inputs with fully transparent pixels.
 
 Input: PNG, JPEG, WebP, BMP, TIFF and GIF (first frame). Images are oriented and decoded to 8-bit RGBA. Output: transparent or solid PNG, lossless WebP, or JPEG on a solid color. Input limits are 256 MiB and 64 megapixels; canvas limit is 50 megapixels. Preserve original masters if you need metadata, animations, ICC profiles or higher bit depth.
 
-Output folders must be empty or new. Resume with the original command plus `--resume`. Processing logs failures per image, continues, then returns a nonzero status if any failed. Never edit a completed file in place. A power loss between saving a file and recording its checksum can leave an unconfirmed output. Inspect it and rerun into a new folder.
+Output folders must be empty or new. Resume with the original command plus `--resume`. Processing logs failures per image, continues, then returns a nonzero status if any failed. After an interruption, Luxor preserves an incomplete final report fragment separately. Unconfirmed outputs are regenerated and reused only if the bytes match. A changed source, model, transform or completed output requires a new folder. Never edit a completed file in place.
 
 ## Build from source
 

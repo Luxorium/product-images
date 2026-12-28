@@ -9,16 +9,89 @@ use crate::{
 };
 use eframe::egui::{Frame, *};
 
+/// Ignore held keys and platform shortcuts (in particular Ctrl/Cmd+A).
+fn review_key(events: &[Event]) -> Option<(Mark, bool)> {
+    events.iter().find_map(|event| {
+        if let Event::Key {
+            key,
+            pressed: true,
+            repeat: false,
+            modifiers,
+            ..
+        } = event
+            && (modifiers.is_none() || *modifiers == Modifiers::SHIFT)
+        {
+            let mark = match key {
+                Key::A => Mark::Approved,
+                Key::F => Mark::Flagged,
+                _ => return None,
+            };
+            Some((mark, modifiers.shift))
+        } else {
+            None
+        }
+    })
+}
+
 pub(super) struct Retouch {
     pub editor: Editor,
     brush: Brush,
     texture: TextureHandle,
     dragging: bool,
     pan: bool,
+    piece: bool,
+    view: MaskView,
+    note: Option<String>,
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum MaskView {
+    #[default]
+    Cutout,
+    Overlay,
+    Alpha,
+}
+
+impl MaskView {
+    fn next(self) -> Self {
+        match self {
+            Self::Cutout => Self::Overlay,
+            Self::Overlay => Self::Alpha,
+            Self::Alpha => Self::Cutout,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Cutout => "Cutout",
+            Self::Overlay => "Overlay",
+            Self::Alpha => "Mask",
+        }
+    }
+    fn pixel(self, mut color: [u8; 4], alpha: u8) -> [u8; 4] {
+        match self {
+            Self::Cutout => {
+                color[3] = alpha;
+                color
+            }
+            Self::Overlay => {
+                // Keep the original detail visible beneath the removal tint.
+                let tint = (255 - u32::from(alpha)) * 3 / 5;
+                for (c, target) in color[..3].iter_mut().zip([235u32, 52, 88]) {
+                    *c = ((u32::from(*c) * (255 - tint) + target * tint + 127) / 255) as u8;
+                }
+                color
+            }
+            Self::Alpha => [alpha, alpha, alpha, 255],
+        }
+    }
 }
 impl Retouch {
+    pub(super) fn unsaved(&self) -> bool {
+        self.editor.has_changes()
+    }
     pub fn new(editor: Editor, ctx: &Context) -> Self {
-        let texture = ctx.load_texture("paint", preview(&editor), TextureOptions::LINEAR);
+        let view = MaskView::default();
+        let texture = ctx.load_texture("paint", preview(&editor, view), TextureOptions::LINEAR);
         let radius = (editor.original().width().max(editor.original().height()) as f32 * 0.024)
             .clamp(2., 90.);
         Self {
@@ -30,53 +103,90 @@ impl Retouch {
             },
             dragging: false,
             pan: false,
+            piece: false,
+            view,
+            note: None,
         }
     }
     fn update(&mut self) {
         self.texture
-            .set(preview(&self.editor), TextureOptions::LINEAR);
+            .set(preview(&self.editor, self.view), TextureOptions::LINEAR);
     }
     fn toolbar(&mut self, ui: &mut Ui, keys: bool) {
-        let undo = keys && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z));
+        let keys = keys && !ui.ctx().wants_keyboard_input();
+        // egui ignores extra Shift when matching a command. Consume redo first.
         let redo = keys
             && ui.input_mut(|i| {
                 i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)
                     || i.consume_key(Modifiers::COMMAND, Key::Y)
             });
+        let undo = keys && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z));
+        let shortcut = |key| keys && ui.input_mut(|i| i.consume_key(Modifiers::NONE, key));
+        if shortcut(Key::M) {
+            self.view = self.view.next();
+            self.update();
+        }
+        if shortcut(Key::OpenBracket) {
+            self.brush.radius = (self.brush.radius / 1.25).max(0.5);
+        }
+        if shortcut(Key::CloseBracket) {
+            self.brush.radius = (self.brush.radius * 1.25).min(512.);
+        }
+        let erase = shortcut(Key::E);
+        let restore = shortcut(Key::R);
         ui.horizontal_wrapped(|ui| {
-            for (tool, icon, text) in [
-                (Tool::Erase, ERASE, "Erase"),
-                (Tool::Restore, RESTORE, "Restore"),
+            for (tool, icon, text, pressed) in [
+                (Tool::Erase, ERASE, "Erase", erase),
+                (Tool::Restore, RESTORE, "Restore", restore),
             ] {
-                let active = !self.pan && self.brush.tool == tool;
+                let active = !self.pan && !self.piece && self.brush.tool == tool;
                 if ui
                     .selectable_label(
                         active,
                         combined(icon, text, 14., if active { GREEN } else { INK }),
                     )
                     .clicked()
+                    || pressed
                 {
                     self.brush.tool = tool;
                     self.pan = false;
+                    self.piece = false;
+                    self.note = None;
                 }
+            }
+            if ui
+                .selectable_label(self.piece, "Remove piece")
+                .on_hover_text(
+                    "Click one disconnected area to erase it. Undo restores the whole piece.",
+                )
+                .clicked()
+            {
+                self.piece = true;
+                self.pan = false;
+                self.note = None;
             }
             if ui
                 .selectable_label(self.pan, combined(PAN, "Move", 14., INK))
                 .clicked()
             {
                 self.pan = true;
+                self.piece = false;
+                self.note = None;
             }
             ui.separator();
-            ui.label(muted("Radius"));
-            ui.spacing_mut().slider_width = 86.;
-            ui.add(
-                Slider::new(&mut self.brush.radius, 0.5..=512.)
-                    .logarithmic(true)
-                    .suffix(" px")
-                    .max_decimals(1),
-            );
-            ui.label(muted("Softness"));
-            ui.add(Slider::new(&mut self.brush.softness, 0.0..=1.0).max_decimals(2));
+            if !self.piece && !self.pan {
+                ui.label(muted("Radius"));
+                ui.spacing_mut().slider_width = 82.;
+                ui.add(
+                    Slider::new(&mut self.brush.radius, 0.5..=512.)
+                        .logarithmic(true)
+                        .suffix(" px")
+                        .max_decimals(1),
+                )
+                .on_hover_text("Use [ or ] to resize the brush");
+                ui.label(muted("Softness"));
+                ui.add(Slider::new(&mut self.brush.softness, 0.0..=1.0).max_decimals(2));
+            }
             if ui
                 .add_enabled_ui(self.editor.can_undo(), |ui| tool(ui, UNDO, "Undo stroke"))
                 .inner
@@ -84,6 +194,7 @@ impl Retouch {
                 || undo
             {
                 self.editor.undo();
+                self.note = None;
                 self.update();
             }
             if ui
@@ -93,7 +204,15 @@ impl Retouch {
                 || redo
             {
                 self.editor.redo();
+                self.note = None;
                 self.update();
+            }
+            if self.piece {
+                ui.label(muted(
+                    self.note
+                        .as_deref()
+                        .unwrap_or("Click a disconnected area to remove it."),
+                ));
             }
         });
     }
@@ -106,6 +225,23 @@ impl Retouch {
             && clip.contains(xy)
         {
             let scale = rect.width() / self.editor.original().width() as f32;
+            if self.piece {
+                ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+                if res.clicked() {
+                    let point = (xy - rect.min) / scale;
+                    self.note = Some(
+                        match self.editor.erase_piece(point.x as u32, point.y as u32) {
+                            Ok(0) => "This point is already transparent.".into(),
+                            Ok(_) => {
+                                self.update();
+                                "Piece removed. Undo to restore it.".into()
+                            }
+                            Err(err) => err.to_string(),
+                        },
+                    );
+                }
+                return;
+            }
             let radius = self.brush.radius * scale;
             let cursor = ui.painter().with_clip_rect(clip);
             cursor.circle_stroke(xy, radius + 1., stroke(1.5, Color32::BLACK));
@@ -129,7 +265,7 @@ impl Retouch {
 
 // Keep the working mask at input resolution. A bounded texture keeps brush strokes
 // responsive even when the original is too large for an integrated GPU texture.
-fn preview(e: &Editor) -> ColorImage {
+fn preview(e: &Editor, view: MaskView) -> ColorImage {
     let im = e.original();
     let (w, h) = im.dimensions();
     let scale = (1800. / w.max(h) as f64).min(1.);
@@ -139,8 +275,7 @@ fn preview(e: &Editor) -> ColorImage {
         for x in 0..a {
             let i = ((x * 2 + 1) * w / (2 * a)).min(w - 1);
             let j = ((y * 2 + 1) * h / (2 * b)).min(h - 1);
-            let mut pixel = im.get_pixel(i, j).0;
-            pixel[3] = e.mask().get_pixel(i, j)[0];
+            let pixel = view.pixel(im.get_pixel(i, j).0, e.mask().get_pixel(i, j)[0]);
             data.extend_from_slice(&pixel);
         }
     }
@@ -149,7 +284,7 @@ fn preview(e: &Editor) -> ColorImage {
 
 impl App {
     fn exit_paint(&mut self) {
-        if self.retouch.as_ref().is_some_and(|e| e.editor.can_undo()) {
+        if self.retouch.as_ref().is_some_and(Retouch::unsaved) {
             self.modal(Dialog::Discard);
         } else {
             self.retouch = None;
@@ -173,6 +308,25 @@ impl App {
             self.reset_zoom();
         }
     }
+    fn review_and_advance(&mut self, n: usize, mark: Mark, advance: bool) {
+        // Shift applies a decision even when it already matches, without toggling it off.
+        if !(advance && self.rows[n].mark == mark) && !self.mark(n, mark) {
+            return;
+        }
+        if advance {
+            let visible = self.review_indices();
+            let pending = |&i: &usize| {
+                i != n && self.rows[i].item.error.is_none() && self.rows[i].mark == Mark::Pending
+            };
+            self.detail = visible
+                .iter()
+                .copied()
+                .filter(pending)
+                .find(|i| *i > n)
+                .or_else(|| visible.into_iter().find(pending));
+            self.reset_zoom();
+        }
+    }
     pub(super) fn compare(&mut self, ctx: &Context, n: usize) {
         if n >= self.rows.len() {
             self.detail = None;
@@ -180,7 +334,7 @@ impl App {
             return;
         }
         let edit = self.retouch.is_some();
-        let interactive = !self.busy() && self.dialog.is_none() && self.error.is_none();
+        let interactive = self.can_review() && self.dialog.is_none() && self.error.is_none();
         let key = |code| interactive && ctx.input(|i| i.key_pressed(code));
         if key(Key::Escape) {
             if edit {
@@ -192,6 +346,25 @@ impl App {
         }
         let state = review_status(&self.rows[n]);
         let failed = self.rows[n].item.error.is_some();
+        let export_path = self
+            .folder
+            .as_deref()
+            .and_then(|folder| self.rows[n].export(folder));
+        let export_tex = if edit {
+            None
+        } else {
+            export_path
+                .as_deref()
+                .and_then(|path| self.thumbs.get(path, true))
+        };
+        let missing = export_path
+            .as_deref()
+            .is_some_and(|path| self.thumbs.failed(path, true));
+        let decision = if interactive && !edit && !failed {
+            ctx.input(|i| review_key(&i.events))
+        } else {
+            None
+        };
         let visible = self.review_indices();
         let prev = visible.iter().any(|i| *i < n);
         let next = visible.iter().any(|i| *i > n);
@@ -207,7 +380,7 @@ impl App {
                     .inner_margin(Margin::symmetric(20, 12)),
             )
             .show(ctx, |ui| {
-                ui.add_enabled_ui(!self.busy(), |ui| {
+                ui.add_enabled_ui(self.can_review(), |ui| {
                     ui.horizontal(|ui| {
                         if edit {
                             if button(ui, BACK, "Cancel edit").clicked() {
@@ -217,10 +390,11 @@ impl App {
                             self.detail = None;
                         }
                         let label = &self.rows[n].item.input.label;
-                        ui.label(title(
-                            compact(label, if ui.available_width() > 950. { 56 } else { 27 }),
-                            17.,
-                        ))
+                        let name_width = (ui.available_width() - 362.).max(100.);
+                        ui.add_sized(
+                            vec2(name_width.min(490.), 26.),
+                            Label::new(title(label, 17.)).truncate().halign(Align::Min),
+                        )
                         .on_hover_text(label);
                         let State(icon, name, fg, bg) = state;
                         badge(ui, icon, name, fg, bg);
@@ -266,14 +440,28 @@ impl App {
                 } else if let Some(e) = &mut self.retouch {
                     ui.add_enabled_ui(interactive, |ui| e.toolbar(ui, interactive));
                 } else {
-                    if let Some(g) = self.rows[n].geometry() {
-                        for text in &g.warnings {
-                            ui.label(RichText::new(text).color(WARN).size(14.));
-                        }
+                    if missing {
+                        inline_error(ui, "Cannot display the saved result. Check the batch folder and reopen it.");
+                    }
+                    if self.rows[n].interrupted {
+                        ui.colored_label(WARN, "The last decision was interrupted. Check this result again.");
+                    }
+                    if let Some(g) = self.rows[n].geometry()
+                        && !g.warnings.is_empty()
+                    {
+                        ScrollArea::vertical()
+                            .id_salt(("mask-notes", n))
+                            .max_height(82.)
+                            .show(ui, |ui| {
+                                for text in &g.warnings {
+                                    ui.label(RichText::new(text).color(WARN).size(14.));
+                                }
+                            });
                     }
                     ui.add_enabled_ui(interactive, |ui| {
                         ui.horizontal_wrapped(|ui| {
-                            if button(ui, RESTORE, "Edit mask").clicked() {
+                            if ui.add_enabled_ui(!self.busy(), |ui| button(ui, RESTORE, "Edit mask"))
+                                .inner.clicked() {
                                 self.edit_mask(n);
                             }
                             if self.rows[n].edit.is_some()
@@ -289,8 +477,15 @@ impl App {
                                     g.trimmed[0], g.trimmed[1], g.subject[0], g.subject[1], g.scale
                                 )));
                             }
+                            let count = self.rows[n].item.input.listing_count();
+                            if count > 0 {
+                                let label = if count == 1 { "Listing".to_owned() } else { format!("{count} listings") };
+                                if button(ui, SHOP, &label).on_hover_text("View the products using this photo").clicked() {
+                                    self.modal(Dialog::Listings(n));
+                                }
+                            }
                             let marked = self.rows[n].mark;
-                            if button(
+                            let flag = button(
                                 ui,
                                 FLAG,
                                 if marked == Mark::Flagged {
@@ -298,13 +493,9 @@ impl App {
                                 } else {
                                     "Flag  F"
                                 },
-                            )
-                            .clicked()
-                                || key(Key::F)
-                            {
-                                self.mark(n, Mark::Flagged);
-                            }
-                            if primary(
+                            ).on_hover_text("Shift + F: flag and go to the next unreviewed result");
+                            let can_approve = export_tex.is_some() || marked == Mark::Approved;
+                            let approve = ui.add_enabled_ui(can_approve, |ui| primary(
                                 ui,
                                 CHECK,
                                 if marked == Mark::Approved {
@@ -312,11 +503,15 @@ impl App {
                                 } else {
                                     "Approve  A"
                                 },
-                            )
-                            .clicked()
-                                || key(Key::A)
-                            {
+                            )).inner.on_hover_text("Shift + A: approve and go to the next unreviewed result");
+                            if flag.clicked() {
+                                self.mark(n, Mark::Flagged);
+                            } else if approve.clicked() {
                                 self.mark(n, Mark::Approved);
+                            } else if let Some((mark, advance)) = decision
+                                && (mark == Mark::Flagged || can_approve)
+                            {
+                                self.review_and_advance(n,mark,advance);
                             }
                         });
                     });
@@ -332,6 +527,22 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     if !failed {
                         ui.checkbox(&mut self.show_original, "Show original");
+                    }
+                    if let Some(edit) = &mut self.retouch {
+                        let old = edit.view;
+                        ComboBox::from_id_salt("mask-view")
+                            .width(104.)
+                            .selected_text(old.label())
+                            .show_ui(ui, |ui| {
+                                for v in [MaskView::Cutout, MaskView::Overlay, MaskView::Alpha] {
+                                    ui.selectable_value(&mut edit.view, v, v.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text("M: cycle cutout, red overlay and grayscale mask");
+                        if old != edit.view {
+                            edit.update();
+                        }
                     }
                     ui.separator();
                     for (k, label) in ["Grid", "White", "Dark"].into_iter().enumerate() {
@@ -350,7 +561,7 @@ impl App {
                     if tool(ui, ZOOM, "Fit").clicked() {
                         self.reset_zoom();
                     }
-                    if ui.available_width() > 185. {
+                    if ui.available_size_before_wrap().x > 195. {
                         ui.label(muted(if edit {
                             "Space + drag to move"
                         } else {
@@ -369,31 +580,43 @@ impl App {
                     let tex = self.thumbs.get(&self.rows[n].item.input.path, true);
                     let mut r = area;
                     r.max.x = area.left() + w;
-                    self.panel(ui, r, "Original", tex.as_ref(), false, interactive);
+                    let failed_preview = self.thumbs.failed(&self.rows[n].item.input.path, true);
+                    self.panel(
+                        ui,
+                        r,
+                        if failed_preview {
+                            "Original unavailable"
+                        } else {
+                            "Original"
+                        },
+                        tex.as_ref(),
+                        false,
+                        interactive,
+                    );
                 }
                 if !failed {
                     let mut r = area;
                     r.min.x = r.right() - w;
-                    let tex = if let Some(e) = &self.retouch {
-                        Some(e.texture.clone())
+                    let (tex, label) = if let Some(e) = &self.retouch {
+                        let description = match e.view {
+                            MaskView::Cutout => "Edit native cutout",
+                            MaskView::Overlay => "Red shows removed areas",
+                            MaskView::Alpha => "Mask  ·  White keeps, black removes",
+                        };
+                        (Some(e.texture.clone()), description.to_owned())
                     } else {
-                        self.folder
-                            .as_ref()
-                            .and_then(|d| self.rows[n].export(d))
-                            .and_then(|path| self.thumbs.get(&path, true))
-                    };
-                    self.panel(
-                        ui,
-                        r,
-                        if edit {
-                            "Edit native cutout"
+                        let label = if missing {
+                            "Result unavailable".into()
+                        } else if self.rows[n].edit.is_some() {
+                            "Normalized  ·  Edited mask".into()
+                        } else if let Some(source) = self.rows[n].item.mask_source {
+                            format!("Normalized  ·  {}", source.label())
                         } else {
-                            "Normalized"
-                        },
-                        tex.as_ref(),
-                        edit,
-                        interactive,
-                    );
+                            "Normalized".to_owned()
+                        };
+                        (export_tex, label)
+                    };
+                    self.panel(ui, r, &label, tex.as_ref(), edit, interactive);
                 }
             });
     }
@@ -431,7 +654,11 @@ impl App {
             p.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                "Loading preview…",
+                if label.ends_with("unavailable") {
+                    "Preview unavailable"
+                } else {
+                    "Loading preview…"
+                },
                 display(16.),
                 MUTED,
             );
@@ -445,7 +672,14 @@ impl App {
             });
         if interactive && res.hovered() {
             let delta = ui.input(|i| i.smooth_scroll_delta.y);
+            let old_zoom = self.zoom;
             self.zoom = (self.zoom * (delta * 0.006).exp()).clamp(1., 15.);
+            if let Some(p) = res.hover_pos()
+                && old_zoom != self.zoom
+            {
+                let cursor = (p - rect.center()) / rect.size();
+                self.pan = cursor + (self.pan - cursor) * (self.zoom / old_zoom);
+            }
             if move_mode {
                 ui.ctx().set_cursor_icon(if res.dragged() {
                     CursorIcon::Grabbing
@@ -465,5 +699,44 @@ impl App {
         if paint && let Some(edit) = &mut self.retouch {
             edit.stroke(ui, &res, frame, rect, interactive && !move_mode);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_views_reveal_hidden_pixels_without_altering_the_source() {
+        let rgb = [50, 80, 110, 255];
+        assert_eq!(MaskView::Cutout.pixel(rgb, 12), [50, 80, 110, 12]);
+        assert_eq!(MaskView::Alpha.pixel(rgb, 12), [12, 12, 12, 255]);
+        assert_eq!(MaskView::Overlay.pixel(rgb, 255), rgb);
+        let hidden = MaskView::Overlay.pixel(rgb, 0);
+        assert!(hidden[0] > rgb[0] && hidden[1] < rgb[1] && hidden[3] == 255);
+        assert_eq!(MaskView::Cutout.next().next().next().label(), "Cutout");
+    }
+    #[test]
+    fn held_keys_and_platform_shortcuts_do_not_review_photos() {
+        let press = |key, modifiers, repeat| {
+            review_key(&[Event::Key {
+                key,
+                modifiers,
+                repeat,
+                pressed: true,
+                physical_key: None,
+            }])
+        };
+        assert_eq!(
+            press(Key::A, Modifiers::NONE, false),
+            Some((Mark::Approved, false))
+        );
+        assert_eq!(
+            press(Key::F, Modifiers::SHIFT, false),
+            Some((Mark::Flagged, true))
+        );
+        assert_eq!(press(Key::A, Modifiers::SHIFT, true), None);
+        assert_eq!(press(Key::A, Modifiers::COMMAND, false), None);
+        assert_eq!(press(Key::F, Modifiers::CTRL, false), None);
     }
 }

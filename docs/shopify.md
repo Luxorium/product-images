@@ -1,35 +1,41 @@
 # Connect Shopify
 
-Choose **Connect Shopify**. Enter your store’s original `your-shop.myshopify.com` domain or the `your-shop` part. A custom storefront domain or a Shopify admin URL will not work.
+Choose **Connect Shopify**. Paste `https://admin.shopify.com/store/your-shop/products/123`, enter `your-shop.myshopify.com`, or type `your-shop`. Check the displayed domain against **Settings → Domains**. Use the original Shopify address. Custom domains are unsupported.
 
 ![Shopify connection dialog](shopify.png)
 
 ## Published products
 
-Start here to check images visible through the [Storefront API](https://shopify.dev/docs/api/storefront/2026-10#tokenless-access). This does not require a login. For a practice run use **Use Shopify’s demo store** and **Connect & sync**. It reads real network responses from [Shopify's fictional shop](https://shopify.dev/docs/storefronts/headless/mock-shop).
+Use the [Storefront API](https://shopify.dev/docs/api/storefront/2026-10#tokenless-access) without signing in. For practice choose **Use Shopify’s demo store** and **Connect & sync**.
 
-Product visibility varies by sales channel and store configuration. Drafts and other unpublished products may be absent. If Shopify denies public access or the catalog is incomplete, switch to Admin access.
+Visibility depends on sales channels and store settings. Drafts can be absent. For automatic startup sync, enable **Connect to this published catalog at startup** in **Manage store**. This saves only the public domain for reconnecting.
 
 ## Admin catalog
 
-1. Install a custom Shopify app you control with the `read_products` scope. Luxor needs no write permissions.
-2. Obtain a current **Admin API access token** for that store through your authorized app. Follow Shopify’s [access token guide](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens). A server-side app belonging to your store's organization can exchange its own credentials for a [24-hour token](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens/client-credentials-grant).
-3. Choose **Admin catalog**, enter your domain and token, then **Connect & sync**. Do not paste a password, client secret, or Storefront token. Keep tokens out of chat, issues, screenshots and source files.
+1. Install a Shopify app you control with `read_products`. No write permissions are required.
+2. Obtain an [Admin API access token](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens) for this store. Eligible server-side apps can request [24-hour tokens](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens/client-credentials-grant).
+3. Choose **Admin catalog**, enter the store and token, then **Connect & sync**. Never paste passwords, client secrets or Storefront tokens. Keep credentials out of chat, screenshots and source files.
 
-The Admin token stays in memory for this session. Reconnect with a fresh token after expiry or restart. Luxor does not host an OAuth service.
+Admin access is session-only. Reconnect with a fresh token after expiry or restart.
 
-## Sync and review
+## Sync and changes
 
-Sync uses read-only GraphQL queries for products and product media. Shopify serves the image bytes through its CDN. A sync checks the catalog again every 15 minutes while open by default. Adjust this interval or turn it off. **Sync now** refreshes immediately. Initial sync can download many full-size images; watch disk space. Existing copies are reused for unchanged revisions. Shopify's [pagination limits](https://shopify.dev/docs/api/usage/limits) apply.
+Luxor queries products and media every 15 minutes while open by default. Change the interval or disable it. **Sync now** refreshes immediately. Allow space for full-size photos from Shopify’s CDN. Luxor reuses unchanged files. At Shopify’s [25,000-product pagination limit](https://shopify.dev/docs/api/usage/limits) a full comparison is unavailable.
 
-**Meets standard** covers measurable properties of the downloaded file. Shopify may deliver an optimized format. **Needs processing** lists differences. **Check manually** covers unavailable or ambiguous images, including uncertain solid backgrounds. Select the eye icon on a photo to inspect details. The download button in the catalog header creates a local JSON audit.
+**Manage store** shows the last completed sync, products without photos and changes since the first complete sync or **Mark changes as seen**. Refreshes preserve these changes and selections with unchanged files. **New or changed** finds additions, replacements and moves. Removed placements are counted separately. Comparison files contain hashed IDs, image checksums and positions. Published and Admin views have separate histories.
 
-Each product keeps its own gallery. If several selected listings share one photo, **Process shared images once** saves one result. See `listing` and `other_listings` in `approved.json` for all selected product and media IDs. Turn grouping off for separate results.
+An interrupted refresh keeps the previous catalog. Temporary connection failures can retry on the next scheduled sync. After a manual stop, select **Sync now** to resume syncing. Check **Unavailable** and retry before clearing changes.
 
-**Disconnect** ends the session. Cached photos remain on disk so saved batches can reopen. Publishing remains a separate action in Shopify.
+**Meets standard** covers measurable properties of the downloaded file. **Needs processing** lists differences. **Check manually** covers unavailable or ambiguous images. The eye opens details. The download button saves a JSON audit.
+
+**All positions** filters first photos, other images and shared photos. Counts refer to listing placements.
+
+**Process shared images once** groups byte-identical uploads, even across media IDs. Turn it off for separate results. The catalog’s **Shared photos** filter uses the same media ID across products. In Review, **Shared** shows grouped results. Open a result and choose **Listings** to search all associated products. One decision covers every selected placement. `approved.json` includes product and media IDs, handles and positions. Check current positions before publishing.
+
+**Disconnect** ends the session and forgets this store’s startup connection. Cached photos stay on disk so batches can reopen. Luxor makes no changes to Shopify.
 
 ## Terminal
 
-`product-images shopify mock.shop --limit 3` checks three published images. Add `--catalog-only` for listing metadata without photo downloads. The command reads all catalog pages before applying a limit. Omit `--limit` for a complete audit. Supply `--preset shop.json` for your own standards. Each line of output is a JSON record. Treat audit files as private: they include local paths and product IDs.
+`product-images shopify mock.shop --limit 3` reads all pages, then checks three images. Use `--catalog-only` for metadata or `--preset shop.json` for custom standards. JSON audit records contain private paths and IDs.
 
-For Admin access use `--admin-token-stdin` with a pipe from a trusted secret manager. Never put a token on the command line. Both modes use the same read-only connector as the desktop.
+Pipe Admin tokens from a trusted secret manager into `--admin-token-stdin`. Keep tokens off the command line.

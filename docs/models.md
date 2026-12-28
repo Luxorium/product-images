@@ -1,8 +1,9 @@
 # Local models
 
-Open **Local models**. Keep the packaged CPU runtime for the simplest setup. Model selection is independent of export standards.
+Open **Local models**. **Check & use** downloads any missing weights, verifies them and opens the model. Test it on a few representative photos before a large batch. **Save settings** defers loading. Model selection is independent of export standards.
 
-- **BiRefNet Lite**: general foreground removal. Pinned [Hugging Face export](https://huggingface.co/onnx-community/BiRefNet_lite-ONNX) (~214 MiB).
+- **BiRefNet Lite 512**: desktop default for product cutouts. [183 MiB download](https://huggingface.co/studioludens/birefnet-lite-512). CPU tests used about 2 GiB of memory. The 512 px model input does not limit the export size.
+- **BiRefNet Lite 1024**: try it on small details. [214 MiB download](https://huggingface.co/onnx-community/BiRefNet_lite-ONNX). Allow at least 8 GiB of free memory. Large originals can require more.
 - **MODNet**: portrait matting. [Hugging Face export](https://huggingface.co/Xenova/modnet) (~25 MiB).
 - **Existing transparency**: trim an existing cutout. **Keep background** preserves opaque photos. Neither needs a model.
 - **Your model**: choose a local `.onnx`, a `model.json`, a public Hugging Face ONNX file URL, or `hf://owner/repo@revision/onnx/model.onnx`. Use a commit ID for reproducibility. For gated models, download with your own account and choose the file locally.

@@ -1,3 +1,4 @@
+mod changes;
 mod detail;
 mod dialogs;
 mod gallery;
@@ -11,7 +12,7 @@ use crate::{
     model::Options,
     preset::Preset,
     review::{Entry, Mark},
-    shopify::Store,
+    shopify::{Coverage, Store},
 };
 use anyhow::Result;
 use eframe::egui::{self, Frame, *};
@@ -46,6 +47,13 @@ pub fn launch(paths: Vec<PathBuf>, model: Option<String>, smoke_test: bool) -> R
             let mut app = App::new(cc, paths, model);
             if smoke_test {
                 app.test_frames = Some(4);
+            } else if !app.busy()
+                && let Some(store) = app.prefs.startup_store()
+            {
+                // Retain the explicitly remembered connection if the laptop
+                // starts offline so a scheduled refresh can reconnect it.
+                app.store = Some(store.clone());
+                app.sync(store);
             }
             Ok(Box::new(app))
         }),
@@ -68,9 +76,15 @@ enum Dialog {
     Run,
     Help,
     Inspect(usize),
+    Listings(usize),
     Resume,
+    Reuse,
+    Reprocess,
+    Label(PathBuf),
+    Group(Mark),
     Saved(PathBuf),
     Discard,
+    Exit,
     Clear,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,7 +97,51 @@ enum Filter {
     Approved,
     Flagged,
     Warnings,
+    Mask,
+    Inferred,
+    Enlarged,
+    Shared,
+    Edited,
     Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GalleryScope {
+    All,
+    First,
+    Additional,
+    Shared,
+    Exclusive,
+    Changed,
+    Unavailable,
+}
+
+impl GalleryScope {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All positions",
+            Self::First => "First photos",
+            Self::Additional => "Other photos",
+            Self::Shared => "Shared photos",
+            Self::Exclusive => "One product only",
+            Self::Changed => "New or changed",
+            Self::Unavailable => "Unavailable",
+        }
+    }
+    fn includes(self, photo: &Photo) -> bool {
+        let Some(listing) = &photo.listing else {
+            return true;
+        };
+        match self {
+            Self::All => true,
+            Self::First => listing.first_photo,
+            Self::Additional => !listing.first_photo,
+            Self::Shared => listing.uses > 1,
+            Self::Exclusive => listing.uses == 1,
+            Self::Changed => photo.change.is_some(),
+            Self::Unavailable => !photo.eligible(),
+        }
+    }
 }
 
 struct App {
@@ -94,10 +152,11 @@ struct App {
     thumbs: thumbs::Thumbs,
     prefs: Prefs,
     options: Options,
+    model_label: String,
     model_draft: Options,
     preset_draft: Preset,
     custom_source: String,
-    model_kind: usize,
+    model_kind: dialogs::ModelChoice,
     page: Page,
     dialog: Option<Dialog>,
     detail: Option<usize>,
@@ -107,20 +166,26 @@ struct App {
     backdrop: usize,
     show_original: bool,
     filter: Filter,
+    gallery_scope: GalleryScope,
     search: String,
+    listing_search: String,
+    batch_label: String,
+    review_selection: gallery::Selection,
     photos: Vec<Photo>,
     rows: Vec<Entry>,
     folder: Option<PathBuf>,
     manifest: Option<Manifest>,
     store: Option<Store>,
+    coverage: Option<Coverage>,
+    last_sync: Option<Instant>,
+    sync_problem: Option<String>,
+    changes: Option<changes::Changes>,
     shop_name: String,
     admin_access: bool,
-    group_shared: bool,
     token: Zeroizing<String>,
-    auto_sync: bool,
-    interval_minutes: u64,
     next_sync: Option<Instant>,
     task: Option<Task>,
+    exit_after_work: bool,
     progress: Option<(usize, usize)>,
     message: String,
     error: Option<String>,
@@ -132,25 +197,19 @@ impl App {
         let ctx = cc.egui_ctx.clone();
         setup(&ctx);
         let prefs = Prefs::load();
-        let options = Options {
-            model: model
-                .or_else(|| prefs.source.clone())
-                .unwrap_or_else(|| "birefnet".into()),
-            keep_alpha: true,
-            ..Default::default()
-        };
+        let options = prefs.options(model);
         let mut app = Self {
             test_frames: None,
             logo: embedded(&ctx, "brand", include_bytes!("../assets/icon.png")),
             welcome: embedded(&ctx, "welcome", include_bytes!("../assets/welcome.png")),
             thumbs: thumbs::Thumbs::new(&ctx),
             ctx,
+            model_label: options.display_name(),
             options,
             model_draft: Options::default(),
             preset_draft: prefs.preset.clone(),
-            prefs,
             custom_source: String::new(),
-            model_kind: 0,
+            model_kind: dialogs::ModelChoice::BuiltIn("birefnet-512"),
             page: Page::Catalog,
             dialog: None,
             detail: None,
@@ -160,20 +219,27 @@ impl App {
             backdrop: 0,
             show_original: true,
             filter: Filter::All,
+            gallery_scope: GalleryScope::All,
             search: String::new(),
+            listing_search: String::new(),
+            batch_label: String::new(),
+            review_selection: gallery::Selection::default(),
             photos: vec![],
             rows: vec![],
             folder: None,
             manifest: None,
             store: None,
-            shop_name: String::new(),
+            coverage: None,
+            last_sync: None,
+            sync_problem: None,
+            changes: None,
+            shop_name: prefs.public_store.clone().unwrap_or_default(),
             admin_access: false,
-            group_shared: true,
             token: Zeroizing::new(String::new()),
-            auto_sync: true,
-            interval_minutes: 15,
+            prefs,
             next_sync: None,
             task: None,
+            exit_after_work: false,
             progress: None,
             message: "Ready  ·  Photos are processed on this device".into(),
             error: None,
@@ -187,10 +253,16 @@ impl App {
     fn busy(&self) -> bool {
         self.task.is_some()
     }
+    fn can_review(&self) -> bool {
+        // A refresh only replaces the catalog. An open batch and its review
+        // journal are independent and can still be compared and marked.
+        self.task.as_ref().is_none_or(|t| t.kind == Kind::Shop)
+    }
     fn selected(&self) -> usize {
         self.photos.iter().filter(|p| p.selected).count()
     }
     fn switch(&mut self, page: Page) {
+        self.review_selection = Default::default();
         self.page = page;
         self.filter = Filter::All;
         self.detail = None;
@@ -198,23 +270,27 @@ impl App {
     }
     fn modal(&mut self, d: Dialog) {
         self.dialog_error = None;
-        if d == Dialog::Standards {
+        if let Dialog::Label(path) = &d {
+            self.batch_label = self
+                .prefs
+                .batches
+                .get(path)
+                .map(|b| b.label.clone())
+                .unwrap_or_default();
+        }
+        if matches!(d, Dialog::Standards | Dialog::Reuse) {
             self.preset_draft = self.prefs.preset.clone();
+        }
+        if matches!(d, Dialog::Listings(_)) {
+            self.listing_search.clear();
+        }
+        if matches!(d, Dialog::Group(_)) {
+            self.review_selection.confirmed = false;
         }
         if d == Dialog::Model {
             self.model_draft = self.options.clone();
-            self.model_kind = if self.options.adapter.is_some() {
-                5
-            } else {
-                match self.options.model.as_str() {
-                    "birefnet" => 0,
-                    "alpha" => 1,
-                    "frame" => 2,
-                    "modnet" => 3,
-                    _ => 4,
-                }
-            };
-            if self.model_kind == 4 {
+            self.model_kind = dialogs::ModelChoice::for_options(&self.options);
+            if self.model_kind == dialogs::ModelChoice::Custom {
                 self.custom_source = self.options.model.clone();
             }
         }
@@ -263,7 +339,11 @@ impl App {
                     }
                 };
                 group(ui, "WORKSPACE");
-                let pending = self.rows.iter().filter(|r| r.mark == Mark::Pending).count();
+                let pending = self
+                    .rows
+                    .iter()
+                    .filter(|r| r.mark == Mark::Pending && r.item.error.is_none())
+                    .count();
                 for (page, icon, label, count) in [
                     (Page::Catalog, GRID, "Catalog", self.photos.len()),
                     (Page::Review, IMAGES, "Review", pending),
@@ -308,8 +388,18 @@ impl App {
                         ui.add_space(4.);
                         ui.horizontal(|ui| {
                             ui.add_space(3.);
-                            ui.label(glyph(GOOD, 18., MINT));
-                            ui.label(title("Shopify connected", 13.).color(MINT));
+                            let syncing = self.task.as_ref().is_some_and(|t| t.kind == Kind::Shop);
+                            let (icon, text, color) = if syncing {
+                                (SYNC, "Syncing Shopify", MINT)
+                            } else if self.sync_problem.is_some() {
+                                (WARNING, "Shopify sync failed", PEACH)
+                            } else if self.next_sync.is_none() {
+                                (PAUSE, "Shopify sync paused", PEACH)
+                            } else {
+                                (GOOD, "Shopify connected", MINT)
+                            };
+                            ui.label(glyph(icon, 18., color));
+                            ui.label(title(text, 13.).color(color));
                         });
                     }
                 });
@@ -339,7 +429,7 @@ impl App {
                                     .fill(GREEN),
                             );
                         }
-                        if matches!(task.kind, Kind::Scan | Kind::Batch | Kind::Shop) {
+                        if task.kind.can_stop() && !task.ctrl.cancelled() {
                             let paused = task.ctrl.pause.load(Ordering::Relaxed);
                             if tool(
                                 ui,
@@ -398,10 +488,32 @@ impl eframe::App for App {
             }
         }
         self.events();
+        // Keep the process alive until workers have committed or discarded
+        // their files. The OS close button must also respect unsaved masks.
+        if self.exit_after_work && !self.busy() {
+            self.exit_after_work = false;
+            self.dialog = None;
+            if self.error.is_none() {
+                self.retouch = None;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+                return;
+            }
+        }
+        if ctx.input(|i| i.viewport().close_requested())
+            && (self.busy() || self.retouch.as_ref().is_some_and(detail::Retouch::unsaved))
+        {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.modal(Dialog::Exit);
+        }
         if self.busy() {
             ctx.request_repaint_after(Duration::from_millis(240));
         }
-        if !self.busy() && self.dialog.is_none() && self.detail.is_none() && self.error.is_none() {
+        if !self.exit_after_work
+            && !self.busy()
+            && self.dialog.is_none()
+            && self.detail.is_none()
+            && self.error.is_none()
+        {
             let dropped: Vec<_> = ctx.input(|i| {
                 i.raw
                     .dropped_files

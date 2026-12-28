@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -61,8 +61,8 @@ pub fn unique_dir(parent: &Path) -> Result<PathBuf> {
         .duration_since(std::time::UNIX_EPOCH)?
         .as_millis();
     let folder = parent.join(format!("Luxor-{name}"));
-    fs::create_dir_all(parent)?;
-    fs::create_dir(&folder)?;
+    crate::create_private_dir(parent, true)?;
+    crate::create_private_dir(&folder, false)?;
     Ok(folder)
 }
 
@@ -103,14 +103,32 @@ impl Controls {
     }
 }
 
+/// The placement as it was when this batch was made. It remains searchable
+/// offline and can be carried forward when the user reuses a cutout.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Placement {
+    pub store: String,
+    pub product_id: String,
+    pub media_id: String,
+    pub title: String,
+    pub handle: String,
+    pub position: usize,
+    pub first_photo: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Input {
     pub path: PathBuf,
     pub label: String,
+    /// Pinned at Shopify inspection or inherited from a verified cutout.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub source_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub listing: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub other_listings: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub placements: Vec<Placement>,
 }
 impl Input {
     pub fn local(path: PathBuf) -> Self {
@@ -122,26 +140,50 @@ impl Input {
         Self {
             path,
             label,
+            source_sha256: None,
             listing: None,
             other_listings: Vec::new(),
+            placements: Vec::new(),
         }
+    }
+    pub fn listing_count(&self) -> usize {
+        usize::from(self.listing.is_some()) + self.other_listings.len()
+    }
+    pub fn matches(&self, term: &str) -> bool {
+        term.is_empty()
+            || self.label.to_lowercase().contains(term)
+            || self
+                .listing
+                .iter()
+                .chain(&self.other_listings)
+                .any(|s| s.to_lowercase().contains(term))
+            || self.placements.iter().any(|p| {
+                p.title.to_lowercase().contains(term) || p.handle.to_lowercase().contains(term)
+            })
+    }
+    pub fn shared_key(&self) -> &std::ffi::OsStr {
+        self.source_sha256
+            .as_deref()
+            .map(std::ffi::OsStr::new)
+            .unwrap_or_else(|| self.path.as_os_str())
     }
 }
 
 /// Collapse selected associations of a shared Shopify image, in first-selected order.
 /// Local files keep their own names and are never grouped by visual similarity.
 pub fn group_shared(inputs: Vec<Input>) -> Vec<Input> {
-    let mut seen = BTreeMap::<PathBuf, usize>::new();
+    let mut seen = BTreeMap::<std::ffi::OsString, usize>::new();
     let mut output = Vec::<Input>::new();
     for item in inputs {
         if let Some(key) = item.listing.as_ref() {
-            if let Some(&n) = seen.get(&item.path) {
+            if let Some(&n) = seen.get(item.shared_key()) {
                 let target = &mut output[n];
                 target.other_listings.push(key.clone());
                 target.other_listings.extend(item.other_listings);
+                target.placements.extend(item.placements);
                 continue;
             }
-            seen.insert(item.path.clone(), output.len());
+            seen.insert(item.shared_key().to_os_string(), output.len());
         }
         output.push(item);
     }
@@ -171,12 +213,39 @@ pub struct Manifest {
 pub struct Item {
     pub index: usize,
     pub input: Input,
+    /// The operation actually applied to this photo can differ from the batch's
+    /// chosen model when existing cutouts are mixed with opaque originals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask_source: Option<MaskSource>,
     pub geometry: Option<Geometry>,
     pub cutout: Option<PathBuf>,
     pub export: Option<PathBuf>,
     pub cutout_sha256: Option<String>,
     pub export_sha256: Option<String>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskSource {
+    Model,
+    Adapter,
+    Transparency,
+    Frame,
+}
+
+impl MaskSource {
+    pub fn inferred(self) -> bool {
+        matches!(self, Self::Model | Self::Adapter)
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Model => "Model cutout",
+            Self::Adapter => "Adapter cutout",
+            Self::Transparency => "Existing transparency",
+            Self::Frame => "Background kept",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -190,6 +259,8 @@ pub struct Summary {
 }
 
 pub enum Progress {
+    /// The manifest is durable. The batch can now be reopened even after a crash.
+    Started,
     Message(String),
     Item(Box<Item>),
 }
@@ -221,69 +292,174 @@ fn item_paths(job: &Manifest, index: usize) -> (PathBuf, PathBuf) {
     )
 }
 
-fn process(engine: &mut Engine, folder: &Path, job: &Manifest, index: usize) -> Result<Item> {
+/// If power failed between saving an image and appending the report, regenerate
+/// it and compare every byte by digest. Never replace a differing or linked file.
+fn write_result(
+    path: &Path,
+    resume: bool,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<String> {
+    if !path.try_exists()? {
+        write_new(path, write)?;
+        return hub::digest(path);
+    }
+    ensure!(
+        resume && fs::symlink_metadata(path)?.is_file(),
+        "Unexpected file: {}",
+        path.display()
+    );
+    let mut new = NamedTempFile::new_in(path.parent().context("Missing image directory")?)?;
+    write(new.as_file_mut())?;
+    new.as_file_mut().flush()?;
+    let expected = hub::digest(new.path())?;
+    ensure!(
+        expected == hub::digest(path)?,
+        "Unconfirmed image differs from the regenerated result. Preserved {}. Choose a new batch folder.",
+        path.display()
+    );
+    Ok(expected)
+}
+
+fn process(
+    engine: &mut Engine,
+    folder: &Path,
+    job: &Manifest,
+    index: usize,
+    resume: bool,
+) -> Result<Item> {
     let input = &job.inputs[index];
     let (cutout, export) = item_paths(job, index);
     let path = folder.join(&cutout);
     let dest = folder.join(&export);
     ensure!(
-        !path.try_exists()? && !dest.try_exists()?,
-        "An output exists without a completed report entry. Inspect it or choose a new run folder."
-    );
-    ensure!(
         input.path.metadata()?.len() <= imaging::MAX_INPUT_BYTES,
         "Input exceeds 256 MiB"
     );
     let bytes = fs::read(&input.path)?;
+    let observed = hub::hex(&bytes);
     ensure!(
-        job.hashes[index].as_deref() == Some(&hub::hex(&bytes)),
+        input
+            .source_sha256
+            .as_ref()
+            .is_none_or(|pin| pin == &observed),
+        "Image changed since inspection. Restore the original before retrying, or sync and start a new batch."
+    );
+    ensure!(
+        job.hashes[index].as_ref() == Some(&observed),
         "Input changed after this batch started"
     );
     let image = imaging::decode(&bytes)?.into_rgba8();
-    let subject = if job.options.keep_alpha && image.pixels().any(|p| p[3] == 0) {
+    let skipped = job.options.keep_alpha && image.pixels().any(|p| p[3] == 0);
+    let mask_source = if skipped {
+        MaskSource::Transparency
+    } else if job.options.adapter.is_some() {
+        MaskSource::Adapter
+    } else if job.model.device.is_some() {
+        MaskSource::Model
+    } else if job.options.model.trim() == "frame" {
+        MaskSource::Frame
+    } else {
+        MaskSource::Transparency
+    };
+    let subject = if skipped {
         image
     } else {
         engine.cutout(image)?
     };
     let (output, mut geometry) = imaging::normalize(&subject, &job.preset)?;
-    if job.model.device.is_some()
-        && let Some([l, t, r, b]) = imaging::bounds(&subject)
-        && (l == 0 || t == 0 || r == subject.width() || b == subject.height())
-    {
-        geometry.warnings.push(
-            "Mask touches the edge of the source. Check for clipping or leftover background."
-                .into(),
-        );
+    if mask_source != MaskSource::Frame {
+        geometry.check_mask(&subject, mask_source.inferred());
     }
-    write_new(&path, |f| imaging::encode(&subject, Format::Png, 100, f))?;
-    write_new(&dest, |f| {
+    let cutout_sha256 = write_result(&path, resume, |f| {
+        imaging::encode(&subject, Format::Png, 100, f)
+    })?;
+    let export_sha256 = write_result(&dest, resume, |f| {
         imaging::encode(&output, job.preset.format, job.preset.quality, f)
     })?;
     Ok(Item {
         index,
         input: input.clone(),
+        mask_source: Some(mask_source),
         geometry: Some(geometry),
         cutout: Some(cutout),
         export: Some(export),
-        cutout_sha256: Some(hub::digest(&path)?),
-        export_sha256: Some(hub::digest(&dest)?),
+        cutout_sha256: Some(cutout_sha256),
+        export_sha256: Some(export_sha256),
         error: None,
     })
 }
 
 pub fn read_report(folder: &Path, job: &Manifest, verify: bool) -> Result<BTreeMap<usize, Item>> {
-    let mut items = BTreeMap::new();
+    Ok(parse_report(folder, job, verify)?.items)
+}
+
+#[derive(Default)]
+struct Report {
+    items: BTreeMap<usize, Item>,
+    trailing: Option<Vec<u8>>,
+}
+impl Report {
+    /// Only called under the batch lock, after all completed rows were verified.
+    fn append_to(&self, folder: &Path) -> Result<File> {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(folder.join("report.jsonl"))?;
+        file.seek(SeekFrom::End(0))?;
+        if let Some(tail) = &self.trailing {
+            if tail.is_empty() {
+                file.write_all(b"\n")?;
+            } else {
+                let mut backup = tempfile::Builder::new()
+                    .prefix("incomplete-report-")
+                    .suffix(".txt")
+                    .tempfile_in(folder)?;
+                backup.write_all(tail)?;
+                backup.as_file().sync_all()?;
+                backup.keep()?;
+                let good = file
+                    .metadata()?
+                    .len()
+                    .checked_sub(tail.len() as u64)
+                    .context("Report changed during resume")?;
+                file.set_len(good)?;
+                file.seek(SeekFrom::Start(good))?;
+            }
+            file.sync_data()?;
+        }
+        Ok(file)
+    }
+}
+fn parse_report(folder: &Path, job: &Manifest, verify: bool) -> Result<Report> {
+    let mut parsed = Report::default();
     let report = folder.join("report.jsonl");
     if !report.try_exists()? {
-        return Ok(items);
+        return Ok(parsed);
     }
     ensure!(
         fs::symlink_metadata(&report)?.is_file(),
         "Refusing a symlinked report"
     );
-    for line in BufReader::new(File::open(&report)?).lines() {
-        let item: Item = serde_json::from_str(&line?)
-            .context("Damaged batch report; inspect the last line before resuming")?;
+    let mut reader = BufReader::new(File::open(&report)?);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        let complete = line.ends_with(b"\n");
+        let item: Item = match serde_json::from_slice(&line) {
+            Ok(row) => row,
+            Err(e) if !complete && e.is_eof() => {
+                parsed.trailing = Some(line);
+                break;
+            }
+            Err(e) => return Err(e).context("Damaged batch report; inspect it before resuming"),
+        };
+        if !complete {
+            parsed.trailing = Some(Vec::new())
+        }
         ensure!(
             job.inputs.get(item.index) == Some(&item.input),
             "Report does not match batch"
@@ -306,9 +482,9 @@ pub fn read_report(folder: &Path, job: &Manifest, verify: bool) -> Result<BTreeM
                 }
             }
         }
-        items.insert(item.index, item);
+        parsed.items.insert(item.index, item);
     }
-    Ok(items)
+    Ok(parsed)
 }
 
 impl Job {
@@ -317,23 +493,39 @@ impl Job {
         ensure!(!self.inputs.is_empty(), "Select at least one image");
         let folder = &self.output;
         let metadata = folder.join("luxor-job.json");
-        fs::create_dir_all(folder)?;
+        crate::create_private_dir(folder, true)?;
+        let lock_path = folder.join(".lock");
         if self.resume {
             ensure!(metadata.is_file(), "Choose a previous job folder to resume");
-        } else {
-            ensure!(
-                folder.read_dir()?.next().is_none(),
-                "Output is not empty; use a new folder or resume the previous job"
-            );
+        }
+        // A failed or cancelled model download leaves only the lock. Permit
+        // retrying there, without ever reusing an unrelated output folder.
+        let empty = || -> Result<()> {
+            for entry in folder.read_dir()? {
+                ensure!(
+                    entry?.path() == lock_path,
+                    "Output is not empty; use a new folder or resume the previous job"
+                );
+            }
+            Ok(())
+        };
+        if !self.resume {
+            empty()?;
+        }
+        if let Ok(info) = fs::symlink_metadata(&lock_path) {
+            ensure!(info.is_file() && info.len() == 0, "Invalid batch lock");
         }
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(folder.join(".lock"))?;
+            .open(&lock_path)?;
         lock.try_lock()
             .context("Another process is using this output directory")?;
+        if !self.resume {
+            empty()?;
+        }
         progress(Progress::Message("Checking original files…".into()));
         let mut hashes = Vec::new();
         for input in &self.inputs {
@@ -343,7 +535,15 @@ impl Job {
                     ..Default::default()
                 });
             }
-            let sha = if input.path.is_file()
+            // Keep an existing source pin even when the file was temporarily
+            // replaced or missing. Processing verifies the bytes before use.
+            // On resume, re-read every input, including previously saved rows.
+            let sha = if !self.resume
+                && let Some(pin) = &input.source_sha256
+            {
+                hub::check_sha(pin)?;
+                Some(pin.clone())
+            } else if input.path.is_file()
                 && input
                     .path
                     .metadata()
@@ -355,7 +555,16 @@ impl Job {
             };
             hashes.push(sha);
         }
-        let mut engine = Engine::load(&self.options, &mut |s| progress(Progress::Message(s)))?;
+        let result =
+            Engine::load_controlled(&self.options, ctrl, &mut |s| progress(Progress::Message(s)));
+        if !ctrl.ready() {
+            return Ok(Summary {
+                stopped: true,
+                total: self.inputs.len(),
+                ..Default::default()
+            });
+        }
+        let mut engine = result?;
         let job = Manifest {
             version: VERSION.into(),
             inputs: self.inputs,
@@ -383,11 +592,10 @@ impl Job {
                 "Output directories cannot be links"
             );
         }
-        let mut old = read_report(folder, &job, true)?;
-        let mut report = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(folder.join("report.jsonl"))?;
+        let previous = parse_report(folder, &job, true)?;
+        let mut report = previous.append_to(folder)?;
+        let mut old = previous.items;
+        progress(Progress::Started);
         let mut summary = Summary {
             total: job.inputs.len(),
             ..Default::default()
@@ -403,24 +611,27 @@ impl Job {
                 summary.total,
                 input.label
             )));
-            let item = if let Some(item) = old.remove(&index).filter(|r| r.error.is_none()) {
-                summary.skipped += 1;
-                item
-            } else {
-                let item = process(&mut engine, folder, &job, index).unwrap_or_else(|e| Item {
-                    index,
-                    input: input.clone(),
-                    geometry: None,
-                    cutout: None,
-                    export: None,
-                    cutout_sha256: None,
-                    export_sha256: None,
-                    error: Some(format!("{e:#}")),
-                });
-                writeln!(report, "{}", serde_json::to_string(&item)?)?;
-                report.sync_data()?;
-                item
-            };
+            let item =
+                if let Some(item) = old.remove(&index).filter(|r| r.error.is_none()) {
+                    summary.skipped += 1;
+                    item
+                } else {
+                    let item = process(&mut engine, folder, &job, index, self.resume)
+                        .unwrap_or_else(|e| Item {
+                            index,
+                            input: input.clone(),
+                            mask_source: None,
+                            geometry: None,
+                            cutout: None,
+                            export: None,
+                            cutout_sha256: None,
+                            export_sha256: None,
+                            error: Some(format!("{e:#}")),
+                        });
+                    writeln!(report, "{}", serde_json::to_string(&item)?)?;
+                    report.sync_data()?;
+                    item
+                };
             if item.error.is_some() {
                 summary.failed += 1;
             } else {

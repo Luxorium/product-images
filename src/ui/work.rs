@@ -1,5 +1,10 @@
 //! Each operation owns its inputs. Workers can only update the UI via events.
-use super::{App, Dialog, Filter, Page, detail::Retouch, thumbs::Thumbs};
+use super::{
+    App, Dialog, Filter, Page,
+    changes::{Change, Changes},
+    detail::Retouch,
+    thumbs::Thumbs,
+};
 use crate::{
     app_data,
     audit::{Audit, Inspection, Status},
@@ -8,8 +13,8 @@ use crate::{
     imaging,
     model::{Device, Options},
     preset::Preset,
-    review::{self, Entry},
-    shopify::{Listing, Store, SyncImages},
+    review::{self, Entry, Mark},
+    shopify::{Coverage, Listing, Store, TemporaryFailure, inspect_catalog},
 };
 use anyhow::{Context, Result, ensure};
 use eframe::egui;
@@ -26,13 +31,96 @@ use std::{
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub(super) struct BatchInfo {
+    pub label: String,
+    pub description: String,
+}
+
+/// The millisecond suffix is part of a generated folder name. Display UTC to
+/// make recent batches recognizable; leave arbitrary user folder names alone.
+pub(super) fn history_title(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    if let Some(stamp) = name.strip_prefix("Luxor-")
+        && stamp.len() == 13
+        && let Ok(ms) = stamp.parse::<u64>()
+    {
+        let date = httpdate::fmt_http_date(std::time::UNIX_EPOCH + Duration::from_millis(ms));
+        return format!("{} UTC", &date[5..25]);
+    }
+    name.into_owned()
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct Prefs {
     pub preset: Preset,
     pub folder: PathBuf,
     pub recent: Vec<PathBuf>,
+    pub batches: HashMap<PathBuf, BatchInfo>,
     pub source: Option<String>,
+    device: Device,
+    threads: usize,
+    keep_alpha: bool,
+    pub auto_sync: bool,
+    pub interval_minutes: u64,
+    pub group_shared: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_store: Option<String>,
+}
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            preset: Preset::default(),
+            folder: PathBuf::new(),
+            recent: Vec::new(),
+            batches: HashMap::new(),
+            source: None,
+            device: Device::Cpu,
+            threads: Options::default().threads,
+            keep_alpha: true,
+            auto_sync: true,
+            interval_minutes: 15,
+            group_shared: true,
+            public_store: None,
+        }
+    }
 }
 impl Prefs {
+    pub fn startup_store(&self) -> Option<Store> {
+        Store::published(self.public_store.as_deref()?).ok()
+    }
+    pub fn remember_store(&mut self, store: &Store, enabled: bool) {
+        self.public_store = if enabled && !store.admin() {
+            Some(store.domain().into())
+        } else {
+            None
+        };
+    }
+    pub fn options(&self, override_model: Option<String>) -> Options {
+        let model = override_model
+            .or_else(|| self.source.clone())
+            .unwrap_or_else(|| "birefnet-512".into());
+        let inference = !matches!(model.as_str(), "alpha" | "frame");
+        Options {
+            model,
+            keep_alpha: inference && self.keep_alpha,
+            device: if inference { self.device } else { Device::Cpu },
+            threads: self.threads.clamp(1, 64),
+            ..Default::default()
+        }
+    }
+    fn remember_model(&mut self, options: &Options) {
+        // Executables and URLs with query strings must be selected explicitly each session.
+        if options.adapter.is_some() || options.model.contains('?') {
+            return;
+        }
+        self.source = Some(options.model.clone());
+        if !matches!(options.model.as_str(), "alpha" | "frame") {
+            self.device = options.device;
+            self.threads = options.threads;
+            self.keep_alpha = options.keep_alpha;
+        }
+    }
     pub fn load() -> Self {
         let mut prefs = app_data()
             .ok()
@@ -42,6 +130,7 @@ impl Prefs {
         if prefs.preset.bounds().is_err() {
             prefs.preset = Preset::default()
         }
+        prefs.interval_minutes = prefs.interval_minutes.clamp(5, 1440);
         if prefs.folder.as_os_str().is_empty() {
             prefs.folder = directories::UserDirs::new()
                 .map(|d| {
@@ -55,9 +144,10 @@ impl Prefs {
     }
     pub fn save(&self) -> Result<()> {
         let dir = app_data()?;
-        fs::create_dir_all(&dir)?;
+        crate::create_private_dir(&dir, true)?;
         let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
         serde_json::to_writer_pretty(&mut temp, self)?;
+        temp.as_file().sync_all()?;
         temp.persist(dir.join("desktop.json"))?;
         Ok(())
     }
@@ -70,6 +160,7 @@ pub(super) struct Photo {
     pub inspection: Option<Inspection>,
     pub audit: Audit,
     pub selected: bool,
+    pub change: Option<Change>,
 }
 impl Photo {
     fn read(input: Result<Input>, listing: Option<Listing>, preset: &Preset) -> Self {
@@ -107,6 +198,7 @@ impl Photo {
             inspection,
             audit,
             selected: false,
+            change: None,
         }
     }
     pub fn title(&self) -> String {
@@ -125,9 +217,9 @@ impl Photo {
         search.is_empty()
             || self.title().to_lowercase().contains(search)
             || self.listing.as_ref().is_some_and(|s| {
-                s.handle.contains(search)
-                    || s.product_id.contains(search)
-                    || s.media_id.contains(search)
+                s.handle.to_lowercase().contains(search)
+                    || s.product_id.to_lowercase().contains(search)
+                    || s.media_id.to_lowercase().contains(search)
             })
     }
     pub fn reassess(&mut self, p: &Preset) {
@@ -142,6 +234,7 @@ impl Photo {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Scan,
+    Model,
     Shop,
     Batch,
     Open,
@@ -149,6 +242,15 @@ pub(super) enum Kind {
     Editor,
     Correction,
     Audit,
+    Group,
+}
+impl Kind {
+    pub fn can_stop(self) -> bool {
+        matches!(
+            self,
+            Self::Scan | Self::Batch | Self::Shop | Self::Group | Self::Model | Self::Export
+        )
+    }
 }
 pub(super) struct Task {
     pub kind: Kind,
@@ -162,16 +264,18 @@ enum Event {
     StoreStarted(Store),
     Photo(Box<Photo>),
     Row(Box<Entry>),
-    Done(Box<Result<Outcome, String>>),
+    Done(Box<Result<Outcome>>),
 }
 enum Outcome {
     Local(Vec<Photo>, bool),
-    Synced(Store, Vec<Photo>),
+    Prepared(String),
+    Synced(Store, Vec<Photo>, Coverage, Result<Changes, String>),
     Completed(PathBuf, Summary),
     Opened(PathBuf, Box<Manifest>, Vec<Entry>),
     Exported(PathBuf),
     Editor(Box<Editor>),
     Edited(Box<Entry>),
+    Reviewed(Vec<Entry>, Mark, usize),
     Report(PathBuf),
 }
 struct Worker {
@@ -200,7 +304,7 @@ impl Worker {
 
 fn sample_files() -> Result<Vec<PathBuf>> {
     let dir = app_data()?.join("samples").join(crate::VERSION);
-    fs::create_dir_all(&dir)?;
+    crate::create_private_dir(&dir, true)?;
     let assets: [(&str, &[u8]); 6] = [
         (
             "Amber fragrance",
@@ -246,7 +350,7 @@ impl App {
         self.error = None;
         self.dialog = None;
         thread::spawn(move || {
-            let result = worker(&w).map_err(|e| format!("{e:#}"));
+            let result = worker(&w);
             w.send(Event::Done(Box::new(result)));
         });
         self.ctx.request_repaint();
@@ -275,61 +379,74 @@ impl App {
         });
     }
     pub(super) fn sync(&mut self, store: Store) {
-        let initial = self.store.is_none();
-        let cached: HashMap<_, _> = if self
+        let initial = self.store.is_none() || (self.last_sync.is_none() && self.photos.is_empty());
+        let selected: HashMap<_, _> = if self
             .store
             .as_ref()
             .is_some_and(|s| s.domain() == store.domain())
         {
             self.photos
                 .iter()
-                .filter_map(|row| row.listing.as_ref().map(|l| (l.key(), row.clone())))
+                .filter(|row| row.selected)
+                .filter_map(|row| {
+                    Some((
+                        row.listing.as_ref()?.key(),
+                        row.input.as_ref()?.shared_key().to_os_string(),
+                    ))
+                })
                 .collect()
         } else {
             HashMap::new()
         };
         let preset = self.prefs.preset.clone();
         self.start(Kind::Shop, "Connecting to Shopify…", move |w| {
-            let listings = store.catalog(&w.ctrl, |n| {
+            let catalog = store.catalog_with_coverage(&w.ctrl, |n| {
                 w.message(format!("Reading product listings  ·  {n} photos"))
             })?;
-            let mut images = SyncImages::new(&store, preset.background);
+            let listings = catalog.photos;
             let count = listings.len();
             let mut rows = Vec::with_capacity(count);
             if initial {
                 w.send(Event::StoreStarted(store.clone()));
             }
-            for (i, item) in listings.into_iter().enumerate() {
-                w.ready()?;
-                if let Some(old) = cached.get(&item.key())
-                    && old.eligible()
-                    && old.listing.as_ref() == Some(&item)
-                    && old.input.as_ref().is_some_and(|p| p.path.is_file())
-                {
-                    rows.push(old.clone());
-                } else {
-                    w.message(format!("Checking {}  ·  {} / {count}", item.title, i + 1));
-                    let photo = match images.check(&item, &w.ctrl) {
+            if count > 0 {
+                w.message(format!("Checking {count} listing photos…"));
+            }
+            inspect_catalog(
+                &store,
+                &listings,
+                preset.background,
+                &w.ctrl,
+                |i, item, checked| {
+                    w.ready()?;
+                    let photo = match checked {
                         Ok((input, inspection)) => Photo {
+                            change: None,
+                            selected: selected
+                                .get(&item.key())
+                                .is_some_and(|v| v == input.shared_key()),
                             input: Some(input),
-                            listing: Some(item),
+                            listing: Some(item.clone()),
                             audit: inspection.compare(&preset)?,
                             inspection: Some(inspection),
-                            selected: false,
                         },
-                        Err(e) => Photo::read(Err(e), Some(item), &preset),
+                        Err(e) => Photo::read(Err(e), Some(item.clone()), &preset),
                     };
                     w.ready()?;
                     if initial {
                         w.send(Event::Photo(Box::new(photo.clone())));
                     }
                     rows.push(photo);
-                }
-                if (i + 1) % 10 == 0 || i + 1 == count {
-                    w.step(i + 1, count);
-                }
-            }
-            Ok(Outcome::Synced(store, rows))
+                    if (i + 1) % 10 == 0 || i + 1 == count {
+                        w.message(format!("Checking {}  ·  {} / {count}", item.title, i + 1));
+                        w.step(i + 1, count);
+                    }
+                    Ok(())
+                },
+            )?;
+            w.ready()?;
+            let changes = Changes::sync(&store, &mut rows).map_err(|e| format!("{e:#}"));
+            Ok(Outcome::Synced(store, rows, catalog.coverage, changes))
         });
     }
     pub(super) fn options_for_selection(&self) -> Options {
@@ -354,7 +471,7 @@ impl App {
             .filter(|p| p.selected && p.eligible())
             .filter_map(|p| p.input.clone())
             .collect();
-        let inputs = if self.group_shared {
+        let inputs = if self.prefs.group_shared {
             batch::group_shared(inputs)
         } else {
             inputs
@@ -362,27 +479,121 @@ impl App {
         let preset = self.prefs.preset.clone();
         let parent = self.prefs.folder.clone();
         let old = self.folder.clone();
-        self.start(Kind::Batch, "Preparing your batch…", move |w| {
-            let job = if resume {
-                Job::resume_local(&old.context("Select a batch first")?)?
+        self.start_batch(move || {
+            if resume {
+                Job::resume_local(&old.context("Select a batch first")?)
             } else {
                 let output = batch::unique_dir(&parent)?;
-                Job {
+                Ok(Job {
                     inputs,
                     preset,
                     options,
                     output,
                     resume: false,
+                })
+            }
+        });
+    }
+    pub(super) fn reuse(&mut self) {
+        let Some(folder) = self.folder.clone() else {
+            return;
+        };
+        let inputs: Result<Vec<_>> = self
+            .review_indices()
+            .into_iter()
+            .map(|i| &self.rows[i])
+            .filter(|row| row.item.error.is_none())
+            .map(|row| row.reuse(&folder))
+            .collect();
+        let mut options = Options::default();
+        if self
+            .manifest
+            .as_ref()
+            .is_some_and(|m| m.options.model == "frame")
+        {
+            options.model = "frame".into();
+        }
+        let parent = self.prefs.folder.clone();
+        let preset = self.preset_draft.clone();
+        self.start_batch(move || {
+            Ok(Job {
+                inputs: inputs?,
+                preset,
+                options,
+                output: batch::unique_dir(&parent)?,
+                resume: false,
+            })
+        });
+    }
+    pub(super) fn reprocess(&mut self) {
+        let Some(manifest) = &self.manifest else {
+            return;
+        };
+        let inputs: Result<Vec<_>> = self
+            .review_indices()
+            .into_iter()
+            .map(|i| self.rows[i].original(manifest))
+            .collect();
+        let parent = self.prefs.folder.clone();
+        let preset = self.prefs.preset.clone();
+        let options = self.options.clone();
+        self.start_batch(move || {
+            Ok(Job {
+                inputs: inputs?,
+                preset,
+                options,
+                output: batch::unique_dir(&parent)?,
+                resume: false,
+            })
+        });
+    }
+    pub(super) fn mark_selected(&mut self, mark: Mark) {
+        let Some(folder) = self.folder.clone() else {
+            return;
+        };
+        let selected: Vec<_> = self
+            .review_selection
+            .rows
+            .iter()
+            .map(|&i| self.rows[i].clone())
+            .collect();
+        self.start(Kind::Group, "Checking selected results…", move |w| {
+            let rows = review::decide_group(&folder, &selected, mark, |i, total| {
+                if i % 5 == 0 || i == total {
+                    w.step(i, total);
                 }
-            };
+                w.ctrl.ready()
+            })?;
+            Ok(Outcome::Reviewed(rows, mark, selected.len()))
+        });
+    }
+    fn start_batch(&mut self, prepare: impl FnOnce() -> Result<Job> + Send + 'static) {
+        self.start(Kind::Batch, "Preparing your batch…", move |w| {
+            let job = prepare()?;
             let folder = job.output.clone();
             let n = job.inputs.len();
-            w.send(Event::Started(folder.clone()));
+            let mut prior: HashMap<_, _> = if job.resume {
+                review::open(&folder)?
+                    .1
+                    .into_iter()
+                    .map(|row| (row.item.index, row))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
             let summary = job.run(&w.ctrl, |progress| match progress {
+                Progress::Started => w.send(Event::Started(folder.clone())),
                 Progress::Message(m) => w.message(m),
                 Progress::Item(item) => {
                     w.step(item.index + 1, n);
-                    w.send(Event::Row(Box::new((*item).into())));
+                    let mut row = Entry::from(*item);
+                    if let Some(saved) = prior.remove(&row.item.index)
+                        && row.item.error.is_none()
+                        && saved.item.export_sha256 == row.item.export_sha256
+                    {
+                        row = saved;
+                    }
+                    w.send(Event::Row(Box::new(row)));
                 }
             })?;
             Ok(Outcome::Completed(folder, summary))
@@ -402,9 +613,15 @@ impl App {
         self.start(
             Kind::Export,
             "Verifying and copying approved results…",
-            move |_| {
-                Ok(Outcome::Exported(review::export_approved(
-                    &folder, &rows, &parent,
+            move |w| {
+                Ok(Outcome::Exported(review::export_with_progress(
+                    &folder,
+                    &rows,
+                    &parent,
+                    |i, total| {
+                        w.step(i, total);
+                        w.ctrl.ready()
+                    },
                 )?))
             },
         );
@@ -412,14 +629,22 @@ impl App {
     pub(super) fn report(&mut self, path: PathBuf) {
         let rows = self.photos.clone();
         let preset = self.prefs.preset.clone();
+        let shopify = self.store.as_ref().map(|store| serde_json::json!({
+            "domain":store.domain(), "admin":store.admin(), "coverage": self.coverage,
+            "sync_completed": self.last_sync.is_some(), "refresh_failed": self.sync_problem.is_some(),
+        }));
         self.start(Kind::Audit, "Writing catalog report…", move |_| {
             batch::write_new(&path, |file| {
-                let images=rows.into_iter().map(|r|serde_json::json!({
-                    "title":r.title(),"input":r.input,"inspection":r.inspection,"audit":r.audit
-                })).collect::<Vec<_>>();
+                let images=rows.into_iter().map(|r|{
+                    let listing=r.listing.as_ref().map(|l|serde_json::json!({
+                        "product_id":l.product_id,"media_id":l.media_id,"handle":l.handle,
+                        "position":l.position,"first_photo":l.first_photo,"uses":l.uses,"revision":l.revision
+                    }));
+                    serde_json::json!({"title":r.title(),"listing":listing,"input":r.input,"inspection":r.inspection,"audit":r.audit,"change":r.change})
+                }).collect::<Vec<_>>();
                 serde_json::to_writer_pretty(
                     file,
-                    &serde_json::json!({"preset":preset,"images":images}),
+                    &serde_json::json!({"preset":preset,"shopify":shopify,"images":images}),
                 )?;
                 Ok(())
             })?;
@@ -455,6 +680,9 @@ impl App {
         self.prefs.recent.retain(|p| p != folder);
         self.prefs.recent.insert(0, folder.to_path_buf());
         self.prefs.recent.truncate(20);
+        self.prefs
+            .batches
+            .retain(|path, _| self.prefs.recent.contains(path));
         self.save_prefs();
     }
     pub(super) fn save_prefs(&mut self) {
@@ -463,6 +691,18 @@ impl App {
         }
     }
     fn loaded(&mut self, folder: PathBuf, manifest: Manifest, rows: Vec<Entry>) {
+        self.review_selection = Default::default();
+        let n = manifest.inputs.len();
+        let unit = if n == 1 { "photo" } else { "photos" };
+        self.prefs
+            .batches
+            .entry(folder.clone())
+            .or_default()
+            .description = format!(
+            "{n} {unit}  ·  {}  ·  {}",
+            manifest.model.name,
+            super::gallery::layout_text(&manifest.preset)
+        );
         self.remember(&folder);
         self.folder = Some(folder);
         self.rows = rows;
@@ -473,14 +713,26 @@ impl App {
         self.detail = None;
         self.thumbs = Thumbs::new(&self.ctx);
     }
+    pub(super) fn clear_store(&mut self) {
+        self.store = None;
+        self.changes = None;
+        self.coverage = None;
+        self.last_sync = None;
+        self.next_sync = None;
+        self.sync_problem = None;
+    }
     fn finish(&mut self, out: Outcome) -> Result<()> {
         match out {
+            Outcome::Prepared(name) => {
+                self.choose_model();
+                self.message =
+                    format!("{name} loaded successfully. Try a few photos to check the results.");
+            }
             Outcome::Local(rows, append) => {
                 if !append || self.store.is_some() {
                     self.photos.clear();
                 }
-                self.store = None;
-                self.next_sync = None;
+                self.clear_store();
                 let mut have: BTreeSet<_> = self
                     .photos
                     .iter()
@@ -500,19 +752,54 @@ impl App {
                     self.photos.len()
                 );
             }
-            Outcome::Synced(store, rows) => {
+            Outcome::Synced(store, rows, coverage, changes) => {
                 let same = self
                     .store
                     .as_ref()
                     .is_some_and(|s| s.domain() == store.domain());
                 let errors = rows.iter().filter(|row| !row.eligible()).count();
+                let lost = self
+                    .selected()
+                    .saturating_sub(rows.iter().filter(|r| r.selected).count());
                 self.message = format!(
-                    "{}  ·  {} photos synced  ·  {errors} unavailable",
-                    store.domain(),
+                    "{} products  ·  {} photos synced  ·  {errors} unavailable",
+                    coverage.products,
                     rows.len() - errors
                 );
-                self.next_sync =
-                    Some(Instant::now() + Duration::from_secs(self.interval_minutes * 60));
+                if lost > 0 {
+                    self.message.push_str(&format!(
+                        "  ·  {lost} selected photos changed or became unavailable"
+                    ));
+                }
+                if !coverage.without_images.is_empty() {
+                    self.message.push_str(&format!(
+                        "  ·  {} products without photos",
+                        coverage.without_images.len()
+                    ));
+                }
+                self.changes = match changes {
+                    Ok(summary) => {
+                        if summary.count() + summary.removed > 0 {
+                            self.message.push_str(&format!(
+                                "  ·  {} new or changed  ·  {} removed",
+                                summary.count(),
+                                summary.removed
+                            ));
+                        }
+                        Some(summary)
+                    }
+                    Err(e) => {
+                        self.error = Some(format!(
+                            "Photos synced. Could not compare with the saved catalog: {e}"
+                        ));
+                        None
+                    }
+                };
+                let now = Instant::now();
+                self.last_sync = Some(now);
+                self.sync_problem = None;
+                self.coverage = Some(coverage);
+                self.next_sync = Some(now + Duration::from_secs(self.prefs.interval_minutes * 60));
                 self.store = Some(store);
                 self.photos = rows;
                 if !same {
@@ -521,6 +808,12 @@ impl App {
             }
             Outcome::Opened(dir, manifest, rows) => {
                 self.message = format!("Loaded {} results", rows.len());
+                let check = rows.iter().filter(|r| r.interrupted).count();
+                if check > 0 {
+                    self.message.push_str(&format!(
+                        "  ·  Recovered an interrupted review. Check {check} results again."
+                    ));
+                }
                 self.loaded(dir, *manifest, rows);
             }
             Outcome::Completed(dir, s) => {
@@ -556,6 +849,7 @@ impl App {
                 self.pan = egui::Vec2::ZERO;
             }
             Outcome::Edited(row) => {
+                self.review_selection = Default::default();
                 if let Some(r) = self
                     .rows
                     .iter_mut()
@@ -568,6 +862,11 @@ impl App {
                 self.pan = egui::Vec2::ZERO;
                 self.message = "Saved a new revision. Check it before approval.".into();
             }
+            Outcome::Reviewed(rows, mark, count) => {
+                self.rows = rows;
+                self.review_selection = Default::default();
+                self.message = format!("{mark:?} {count} results. Decisions saved to this batch.");
+            }
             Outcome::Report(path) => {
                 self.message = format!("Catalog report saved to {}", path.display())
             }
@@ -576,6 +875,7 @@ impl App {
     }
     fn catalog_opened(&mut self) {
         self.thumbs = Thumbs::new(&self.ctx);
+        self.gallery_scope = super::GalleryScope::All;
         self.page = Page::Catalog;
         self.search.clear();
         self.filter = Filter::All;
@@ -588,6 +888,8 @@ impl App {
                 Ok(Event::Text(m)) => self.message = m,
                 Ok(Event::Progress(a, b)) => self.progress = Some((a, b)),
                 Ok(Event::Started(folder)) => {
+                    self.review_selection = Default::default();
+                    self.remember(&folder);
                     self.folder = Some(folder);
                     self.manifest = None;
                     self.rows.clear();
@@ -597,6 +899,7 @@ impl App {
                     self.detail = None;
                 }
                 Ok(Event::StoreStarted(store)) => {
+                    self.clear_store();
                     self.store = Some(store);
                     self.photos.clear();
                     self.catalog_opened();
@@ -607,18 +910,30 @@ impl App {
                     let kind = task.kind;
                     self.task = None;
                     self.progress = None;
-                    let res = match *result {
-                        Ok(out) => self.finish(out).map_err(|e| format!("{e:#}")),
-                        Err(e) => Err(e),
-                    };
-                    if let Err(msg) = res {
+                    if let Err(e) = result.and_then(|out| self.finish(out)) {
+                        let msg = format!("{e:#}");
+                        let stopped = msg == "Stopped" || msg == "Sync stopped";
                         if kind == Kind::Shop {
                             self.next_sync = None;
+                            if self.store.is_some() && !stopped {
+                                self.sync_problem = Some(msg.clone());
+                                if e.is::<TemporaryFailure>() && self.prefs.auto_sync {
+                                    self.next_sync = Some(
+                                        Instant::now()
+                                            + Duration::from_secs(self.prefs.interval_minutes * 60),
+                                    );
+                                    self.message = format!(
+                                        "Shopify refresh failed. Retrying in {} min. See Manage store.",
+                                        self.prefs.interval_minutes
+                                    );
+                                    break;
+                                }
+                            }
                         }
                         if kind == Kind::Batch && self.rows.is_empty() {
                             self.page = Page::Catalog;
                         }
-                        self.message = if msg == "Stopped" || msg == "Sync stopped" {
+                        self.message = if stopped {
                             if kind == Kind::Shop && self.store.is_some() {
                                 "Sync paused. Select Sync now to complete this catalog.".into()
                             } else {
@@ -633,14 +948,19 @@ impl App {
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    if task.kind == Kind::Shop {
+                        self.next_sync = None;
+                    }
                     self.task = None;
+                    self.progress = None;
                     self.error=Some("The background operation stopped unexpectedly. Your original files are unchanged.".into());
                     break;
                 }
             }
         }
-        if let Some(store) = self.store.clone()
-            && self.auto_sync
+        if !self.exit_after_work
+            && let Some(store) = self.store.clone()
+            && self.prefs.auto_sync
             && let Some(next) = self.next_sync
         {
             if Instant::now() >= next {
@@ -665,9 +985,21 @@ impl App {
             row.reassess(&self.prefs.preset);
         }
         self.save_prefs();
-        self.filter = Filter::All;
+        if self.page == Page::Catalog {
+            self.filter = Filter::All;
+        }
         self.message = "Catalog checked against the new standard".into();
         self.dialog = None;
+    }
+    pub(super) fn prepare_model(&mut self) {
+        let options = self.model_draft.clone();
+        self.start(Kind::Model, "Checking the model…", move |w| {
+            ensure!(options.adapter.is_none(), "Adapters require a batch");
+            let result =
+                crate::model::Engine::load_controlled(&options, &w.ctrl, &mut |s| w.message(s));
+            w.ready()?;
+            Ok(Outcome::Prepared(result?.identity.name))
+        });
     }
     pub(super) fn choose_model(&mut self) {
         self.options = self.model_draft.clone();
@@ -676,11 +1008,8 @@ impl App {
         {
             self.options.device = Device::Cpu;
         }
-        self.prefs.source = if self.options.adapter.is_none() && !self.options.model.contains('?') {
-            Some(self.options.model.clone())
-        } else {
-            None
-        };
+        self.model_label = self.options.display_name();
+        self.prefs.remember_model(&self.options);
         self.save_prefs();
         self.dialog = None;
         self.message = "Local processing settings updated".into();
@@ -705,4 +1034,74 @@ pub(super) fn show_folder(path: &Path) -> Result<()> {
     };
     std::process::Command::new(opener).arg(path).spawn()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn model_and_sync_settings_survive_reload_without_trusted_programs_or_tokens() {
+        let mut prefs: Prefs = serde_json::from_str(r#"{"source":"model.json"}"#).unwrap();
+        assert!(prefs.options(None).keep_alpha && prefs.auto_sync && prefs.group_shared);
+        let model = Options {
+            model: "hf://publisher/foreground@v1/model.onnx".into(),
+            device: Device::Cuda,
+            threads: 3,
+            keep_alpha: false,
+            ..Default::default()
+        };
+        prefs.remember_model(&model);
+        prefs.auto_sync = false;
+        prefs.interval_minutes = 30;
+        prefs.group_shared = false;
+        prefs.remember_model(&Options {
+            adapter: Some("/test/executable".into()),
+            ..Default::default()
+        });
+        prefs.remember_model(&Options {
+            model: "https://example.com/model.onnx?token=private".into(),
+            ..Default::default()
+        });
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(!json.contains("executable") && !json.contains("token"));
+        let loaded: Prefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.options(None), model);
+        assert_eq!(loaded.options(Some("alpha".into())).device, Device::Cpu);
+        assert!(!loaded.auto_sync && !loaded.group_shared);
+        assert_eq!(loaded.interval_minutes, 30);
+    }
+    #[test]
+    fn auto_connect_only_uses_an_explicitly_remembered_public_domain() {
+        let mut settings = Prefs::default();
+        assert!(settings.startup_store().is_none());
+        let store = Store::published("Example").unwrap();
+        settings.remember_store(&store, true);
+        let next: Prefs = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        let saved = next.startup_store().unwrap();
+        assert_eq!(saved.domain(), "example.myshopify.com");
+        assert!(!saved.admin());
+        settings.remember_store(&store, false);
+        assert!(settings.startup_store().is_none());
+        settings.remember_store(
+            &Store::new("merchant", "test-only-token".into()).unwrap(),
+            true,
+        );
+        assert!(settings.startup_store().is_none());
+        let data = serde_json::to_string(&settings).unwrap();
+        assert!(!data.contains("merchant") && !data.contains("test-only-token"));
+    }
+    #[test]
+    fn generated_batch_folders_have_readable_history_titles() {
+        assert_eq!(
+            history_title(Path::new("Luxor-1704067200000")),
+            "01 Jan 2024 00:00:00 UTC"
+        );
+        for name in [
+            "team photos",
+            "Luxor-favorites",
+            "Luxor-18446744073709551615",
+        ] {
+            assert_eq!(history_title(Path::new(name)), name);
+        }
+    }
 }

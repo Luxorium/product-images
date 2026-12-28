@@ -1,6 +1,7 @@
 use super::{
-    App, Dialog, Page,
-    gallery::{State, audit_status, layout_text, model_name},
+    App, Dialog, GalleryScope, Page,
+    changes::Changes,
+    gallery::{State, audit_status, layout_text},
     widgets::*,
     work::pick_files,
 };
@@ -8,6 +9,7 @@ use crate::{
     batch, hub,
     model::Device,
     preset::{Anchor, Format, Preset, Size, Upscale},
+    review::Mark,
     shopify::Store,
 };
 use eframe::egui::{self, Frame, *};
@@ -15,6 +17,61 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ModelChoice {
+    BuiltIn(&'static str),
+    Custom,
+    Adapter,
+}
+
+impl ModelChoice {
+    const CHOICES: &[(Self, &'static str, &'static str)] = &[
+        (
+            Self::BuiltIn("birefnet-512"),
+            "BiRefNet Lite 512",
+            "Everyday cutouts  ·  183 MiB",
+        ),
+        (
+            Self::BuiltIn("birefnet"),
+            "BiRefNet Lite 1024",
+            "Fine detail  ·  214 MiB  ·  High memory",
+        ),
+        (
+            Self::BuiltIn("alpha"),
+            "Existing transparency",
+            "Skip inference for prepared cutouts",
+        ),
+        (
+            Self::BuiltIn("frame"),
+            "Keep background",
+            "Resize the whole photo",
+        ),
+        (
+            Self::BuiltIn("modnet"),
+            "MODNet",
+            "Portrait matting  ·  25 MiB",
+        ),
+        (
+            Self::Custom,
+            "Your model",
+            "ONNX file, model.json or Hugging Face",
+        ),
+        (Self::Adapter, "Local adapter", "Run a trusted executable"),
+    ];
+
+    pub(super) fn for_options(options: &crate::model::Options) -> Self {
+        if options.adapter.is_some() {
+            return Self::Adapter;
+        }
+        Self::CHOICES
+            .iter()
+            .find_map(|&(choice, _, _)| {
+                matches!(choice, Self::BuiltIn(id) if id == options.model).then_some(choice)
+            })
+            .unwrap_or(Self::Custom)
+    }
+}
 use zeroize::Zeroizing;
 
 fn pick(ui: &mut Ui, label: &str, icon: &str, detail: &str) -> bool {
@@ -52,6 +109,19 @@ fn pick(ui: &mut Ui, label: &str, icon: &str, detail: &str) -> bool {
 fn number(ui: &mut Ui, n: &mut u32, max: u32) {
     ui.add(DragValue::new(n).range(1..=max).speed(5).suffix(" px"));
 }
+
+fn token_field(ui: &mut Ui, token: &mut String) {
+    // A masked text field still collects undo states. Don't leave credentials
+    // recoverable by Ctrl+Z after cancellation, disconnect or switching stores.
+    let mut input = TextEdit::singleline(token)
+        .id_salt("shopify-admin-access")
+        .password(true)
+        .desired_width(f32::INFINITY)
+        .hint_text("Access token with read_products")
+        .show(ui);
+    input.state.clear_undoer();
+    input.state.store(ui.ctx(), input.response.id);
+}
 fn anchor(ui: &mut Ui, id: &str, v: &mut Anchor, labels: [&str; 3]) {
     let index = match v {
         Anchor::Start => 0,
@@ -84,16 +154,20 @@ fn pair(ui: &mut Ui, label: &str, body: impl FnOnce(&mut Ui)) {
 fn action_row(ui: &mut Ui, icon: &str, text: &str, enabled: bool) -> bool {
     ui.add_space(4.);
     ui.separator();
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        let ok = ui
-            .add_enabled_ui(enabled, |ui| primary(ui, icon, text))
-            .inner
-            .clicked();
-        if flat(ui, "", "Cancel").clicked() {
-            ui.close();
-        }
-        ok
-    })
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 42.),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            let ok = ui
+                .add_enabled_ui(enabled, |ui| primary(ui, icon, text))
+                .inner
+                .clicked();
+            if flat(ui, "", "Cancel").clicked() {
+                ui.close();
+            }
+            ok
+        },
+    )
     .inner
 }
 impl App {
@@ -102,14 +176,21 @@ impl App {
         let (icon, name, width) = match &d {
             Dialog::Import => (IMAGES, "Add images", 475.),
             Dialog::Standards => (RULES, "Image standards", 544.),
+            Dialog::Reuse => (STACK, "Reuse cutouts", 544.),
+            Dialog::Reprocess => (SYNC, "Run again from inputs", 525.),
+            Dialog::Label(_) => (EDIT, "Name this batch", 460.),
+            Dialog::Group(Mark::Approved) => (CHECK, "Approve selected results?", 485.),
+            Dialog::Group(_) => (FLAG, "Flag selected results?", 485.),
             Dialog::Model => (AI, "Local models", 560.),
             Dialog::Connect => (SHOP, "Shopify connection", 510.),
             Dialog::Run => (PLAY, "Process selected images", 525.),
             Dialog::Help => (HELP, "Help & shortcuts", 525.),
             Dialog::Inspect(_) => (EYE, "Image details", 495.),
+            Dialog::Listings(_) => (SHOP, "Shopify listings", 560.),
             Dialog::Resume => (PLAY, "Resume this batch", 500.),
             Dialog::Saved(_) => (GOOD, "Approved photos exported", 468.),
             Dialog::Discard => (UNDO, "Discard brush changes?", 426.),
+            Dialog::Exit => (WARNING, "Close Luxor?", 457.),
             Dialog::Clear => (TRASH, "Clear local catalog?", 446.),
         };
         let frame = Frame::new()
@@ -128,7 +209,10 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center),|ui|{if tool(ui,X,"Close").clicked(){ui.close();}});
                 });
                 ui.add_space(6.);
-                ScrollArea::vertical().id_salt(name).max_height((ctx.content_rect().height()-154.).max(250.)).show(ui,|ui|{
+                // The previous height of this modal can be much smaller than
+                // its new content, for example after disconnecting Shopify.
+                let max_height = (ctx.content_rect().height()-154.).max(250.);
+                ScrollArea::vertical().id_salt(name).min_scrolled_height(max_height).max_height(max_height).show(ui,|ui|{
                     ui.set_max_width(width-8.);
                     match &d{
                         Dialog::Import=>{
@@ -139,12 +223,26 @@ impl App {
                             }else if pick(ui,"Sync a Shopify store",SHOP,"Check product listings in read-only mode"){self.modal(Dialog::Connect);}
                             if flat(ui,BOX,"Open the sample catalog").clicked(){self.scan(vec![],false,true);}
                         }
-                        Dialog::Standards=>self.standard_form(ui),
+                        Dialog::Standards|Dialog::Reuse=>self.standard_form(ui),
                         Dialog::Model=>self.model_form(ui),
                         Dialog::Connect=>self.store_form(ui),
                         Dialog::Run=>self.run_form(ui),
+                        Dialog::Reprocess=>self.reprocess_form(ui),
+                        Dialog::Label(path)=>{
+                            ui.label("This name appears in Batches. Files and folders stay in place.");
+                            ui.add(TextEdit::singleline(&mut self.batch_label).desired_width(f32::INFINITY)
+                                .char_limit(90).hint_text(super::work::history_title(path)));
+                            ui.label(muted("Clear the name to show the original date or folder name."));
+                            if action_row(ui,SAVE,"Save name",true){
+                                self.prefs.batches.entry(path.clone()).or_default().label=self.batch_label.trim().to_owned();
+                                self.save_prefs();
+                                ui.close();
+                            }
+                        }
+                        Dialog::Group(mark)=>self.group_form(ui,*mark),
                         Dialog::Help=>self.help(ui),
                         Dialog::Inspect(n)=>self.inspect(ui,*n),
+                        Dialog::Listings(n)=>self.listings(ui,*n),
                         Dialog::Resume=>{
                             ui.label("Luxor checks the original files, model and completed images before retrying missing or failed results. It keeps existing approvals.");
                             if let Some(m)=&self.manifest{
@@ -166,6 +264,7 @@ impl App {
                             ui.label("The saved cutout and original photo will stay unchanged.");
                             if action_row(ui,UNDO,"Discard changes",true){self.retouch=None;self.zoom=1.;self.pan=Vec2::ZERO;ui.close();}
                         }
+                        Dialog::Exit=>self.exit_form(ui),
                         Dialog::Clear=>{
                             ui.label("This removes the photos from the catalog view. Your originals, results and batch history stay on disk.");
                             if action_row(ui,TRASH,"Clear catalog",true){
@@ -178,16 +277,85 @@ impl App {
             });
         if modal.should_close() && self.dialog.as_ref() == Some(&d) {
             self.dialog = None;
+            if d == Dialog::Exit {
+                self.exit_after_work = false;
+            }
         }
         if self.dialog != Some(Dialog::Connect) {
             self.token = Zeroizing::new(String::new());
         }
     }
+    fn exit_form(&mut self, ui: &mut Ui) {
+        if self.exit_after_work {
+            ui.label("Waiting for the current operation to finish safely…");
+            if button(ui, BACK, "Keep window open").clicked() {
+                ui.close();
+            }
+            return;
+        }
+        let (explanation, action) = if let Some(task) = &self.task {
+            if task.kind == super::Kind::Batch {
+                (
+                    "Stop processing after the current photo? Completed results stay in Batches.",
+                    "Stop & close",
+                )
+            } else if task.kind == super::Kind::Export {
+                (
+                    "Stop this export and discard the unfinished copy? Your approvals stay saved.",
+                    "Stop & close",
+                )
+            } else if task.kind.can_stop() {
+                (
+                    "Stop the current operation and close the window?",
+                    "Stop & close",
+                )
+            } else {
+                (
+                    "Luxor will wait for the current operation to finish before closing.",
+                    "Finish & close",
+                )
+            }
+        } else if self
+            .retouch
+            .as_ref()
+            .is_some_and(super::detail::Retouch::unsaved)
+        {
+            (
+                "Closing now discards the current mask changes. Cancel to keep editing or save a revision.",
+                "Discard & close",
+            )
+        } else {
+            ("Your operation has finished.", "Close")
+        };
+        ui.label(explanation);
+        if action_row(ui, X, action, true) {
+            if let Some(t) = &self.task
+                && t.kind.can_stop()
+            {
+                t.ctrl.cancel();
+            }
+            self.exit_after_work = true;
+            ui.ctx().request_repaint();
+        }
+    }
     fn standard_form(&mut self, ui: &mut Ui) {
+        let reuse = self.dialog == Some(Dialog::Reuse);
+        if reuse {
+            let count = self
+                .review_indices()
+                .into_iter()
+                .filter(|&i| self.rows[i].item.error.is_none())
+                .count();
+            ui.label(title(format!("Visible cutouts: {count}"), 16.));
+            ui.label(muted("Create a separate batch with the latest corrections and listing links. No inference is needed. Your catalog and default standards stay as they are."));
+            ui.add(Label::new(muted(self.prefs.folder.display().to_string())).truncate())
+                .on_hover_text(self.prefs.folder.display().to_string());
+        } else {
+            ui.label(muted(
+                "These settings control catalog checks and future exports.",
+            ));
+        }
         let p = &mut self.preset_draft;
-        ui.label(muted(
-            "These settings control catalog checks and future exports.",
-        ));
         ui.horizontal_wrapped(|ui| {
             if button(ui, FOLDER, "Load preset").clicked()
                 && let Some(file) = rfd::FileDialog::new()
@@ -340,7 +508,11 @@ impl App {
         if let Err(e) = &ok {
             inline_error(ui, &e.to_string());
         }
-        if action_row(ui, CHECK, "Apply standards", ok.is_ok()) {
+        if reuse {
+            if action_row(ui, STACK, "Create new batch", ok.is_ok()) {
+                self.reuse();
+            }
+        } else if action_row(ui, CHECK, "Apply standards", ok.is_ok()) {
             self.change_preset(self.preset_draft.clone());
         }
     }
@@ -348,18 +520,7 @@ impl App {
         ui.label(muted(
             "Choose how to isolate the subject. Normalization always runs in Rust.",
         ));
-        let options = [
-            ("BiRefNet Lite", "General product cutouts  ·  214 MiB"),
-            (
-                "Existing transparency",
-                "Skip inference for prepared cutouts",
-            ),
-            ("Keep background", "Resize the whole photo"),
-            ("MODNet", "Portrait matting  ·  25 MiB"),
-            ("Your model", "ONNX file, model.json or Hugging Face"),
-            ("Local adapter", "Run a trusted executable"),
-        ];
-        for (i, (name, description)) in options.iter().enumerate() {
+        for &(choice, name, description) in ModelChoice::CHOICES {
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(
                     vec2(203., 29.),
@@ -367,32 +528,29 @@ impl App {
                     |ui| {
                         if ui
                             .add(egui::RadioButton::new(
-                                self.model_kind == i,
-                                title(*name, 14.5),
+                                self.model_kind == choice,
+                                title(name, 14.5),
                             ))
                             .clicked()
                         {
-                            self.model_kind = i;
+                            self.model_kind = choice;
                         }
                     },
                 );
-                ui.label(muted(*description));
+                ui.label(muted(description));
             });
         }
         let o = &mut self.model_draft;
-        if self.model_kind != 5 {
+        if self.model_kind != ModelChoice::Adapter {
             o.adapter = None;
         }
         o.model = match self.model_kind {
-            0 => "birefnet",
-            1 => "alpha",
-            2 => "frame",
-            3 => "modnet",
+            ModelChoice::BuiltIn(key) => key,
             _ => "",
         }
         .into();
         let mut valid = true;
-        if self.model_kind == 4 {
+        if self.model_kind == ModelChoice::Custom {
             ui.horizontal(|ui| {
                 ui.add(
                     TextEdit::singleline(&mut self.custom_source)
@@ -420,7 +578,7 @@ impl App {
                 "Model settings and supported formats",
                 "https://github.com/Luxorium/product-images/blob/main/docs/models.md",
             );
-        } else if self.model_kind == 5 {
+        } else if self.model_kind == ModelChoice::Adapter {
             ui.horizontal(|ui| {
                 if button(ui, FOLDER, "Choose program").clicked()
                     && let Some(file) = rfd::FileDialog::new().pick_file()
@@ -443,21 +601,39 @@ impl App {
                 WARNING,
                 "This program runs with your permissions. Only choose an adapter you trust. It receives input.png and mask.png paths.",
             );
-        } else if matches!(self.model_kind, 0 | 3) {
-            let (name, link) = if self.model_kind == 0 {
-                (
-                    "BiRefNet Lite on Hugging Face · MIT",
-                    "https://huggingface.co/onnx-community/BiRefNet_lite-ONNX",
-                )
-            } else {
-                (
-                    "MODNet on Hugging Face · Apache-2.0",
-                    "https://huggingface.co/Xenova/modnet",
-                )
-            };
-            ui.hyperlink_to(name, link);
+        } else {
+            match o.model.as_str() {
+                "birefnet-512" => {
+                    ui.hyperlink_to(
+                        "BiRefNet Lite 512 on Hugging Face · MIT",
+                        "https://huggingface.co/studioludens/birefnet-lite-512",
+                    );
+                    ui.label(muted("About 2 GiB of memory in CPU tests. Check fine edges and glass at full size."));
+                }
+                "birefnet" => {
+                    ui.hyperlink_to(
+                        "BiRefNet Lite on Hugging Face · MIT",
+                        "https://huggingface.co/onnx-community/BiRefNet_lite-ONNX",
+                    );
+                    ui.colored_label(
+                        WARN,
+                        "Allow at least 8 GiB of free memory. Choose 512 for smaller computers.",
+                    );
+                }
+                "modnet" => {
+                    ui.hyperlink_to(
+                        "MODNet on Hugging Face · Apache-2.0",
+                        "https://huggingface.co/Xenova/modnet",
+                    );
+                }
+                _ => {}
+            }
         }
-        if matches!(self.model_kind, 0 | 3 | 4) {
+        let inference = !matches!(
+            self.model_kind,
+            ModelChoice::Adapter | ModelChoice::BuiltIn("alpha" | "frame")
+        );
+        if inference {
             ui.separator();
             pair(ui, "Run on", |ui| {
                 ComboBox::from_id_salt("device")
@@ -494,13 +670,35 @@ impl App {
             blurb(
                 ui,
                 LOCK,
-                "Hub weights are downloaded on first use and verified locally. Only use models you trust. Built-in inference keeps your photos on this computer.",
+                "Use trusted models only. Check & use loads the model now and downloads missing Hub weights. Save settings defers loading until the first batch. Photos stay on your computer.",
             );
         } else {
             o.device = Device::Cpu;
             o.keep_alpha = false;
         }
-        if action_row(ui, CHECK, "Use these settings", valid) {
+        if inference {
+            ui.add_space(8.);
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled_ui(valid, |ui| primary(ui, AI, "Check & use"))
+                    .inner
+                    .clicked()
+                {
+                    self.prepare_model();
+                }
+                if ui
+                    .add_enabled_ui(valid, |ui| button(ui, SAVE, "Save settings"))
+                    .inner
+                    .clicked()
+                {
+                    self.choose_model();
+                }
+                if flat(ui, "", "Cancel").clicked() {
+                    ui.close();
+                }
+            });
+        } else if action_row(ui, CHECK, "Use these settings", valid) {
             self.choose_model();
         }
     }
@@ -516,32 +714,142 @@ impl App {
                     "Published products"
                 }
             )));
+            if let Some(c) = &self.coverage {
+                ui.label(muted(format!(
+                    "{} products  ·  {} unique media IDs  ·  {} products without photos",
+                    c.products,
+                    c.unique_media,
+                    c.without_images.len()
+                )));
+                if !c.without_images.is_empty() {
+                    ui.collapsing("Products without photos", |ui| {
+                        ui.label(muted("These products have no image in this catalog. Videos and 3D models are excluded."));
+                        ScrollArea::vertical().id_salt("products-without-images").max_height(144.)
+                            .show_rows(ui, 25., c.without_images.len(), |ui, range| {
+                                for p in &c.without_images[range] {
+                                    ui.horizontal(|ui| {
+                                        if let Some(link) = crate::shopify::admin_url(store.domain(), &p.product_id) {
+                                            ui.hyperlink_to("Open", link);
+                                        }
+                                        ui.add(Label::new(&p.title).truncate()).on_hover_text(&p.handle);
+                                    });
+                                }
+                            });
+                    });
+                }
+            }
+            if let Some(last) = self.last_sync {
+                let mins = last.elapsed().as_secs() / 60;
+                let ago = match mins {
+                    0 => "just now".into(),
+                    1 => "1 minute ago".into(),
+                    _ => format!("{mins} minutes ago"),
+                };
+                ui.label(muted(format!("Last completed sync: {ago}")));
+                ui.ctx().request_repaint_after(Duration::from_secs(30));
+            }
+            if let Some(message) = &self.sync_problem {
+                inline_error(ui, message);
+                if self.next_sync.is_some() && self.prefs.auto_sync {
+                    ui.label(muted("Luxor will try again at the next scheduled refresh."));
+                }
+            }
+            if !store.admin() {
+                let mut reopen = self.prefs.public_store.as_deref() == Some(store.domain());
+                if ui
+                    .checkbox(&mut reopen, "Connect to this published catalog at startup")
+                    .changed()
+                {
+                    self.prefs.remember_store(&store, reopen);
+                    self.save_prefs();
+                }
+            }
             if self.next_sync.is_none() {
                 ui.label(
-                    RichText::new("Sync paused. Retry or reconnect with a fresh token.")
-                        .color(WARN),
+                    RichText::new(if store.admin() {
+                        "Sync paused. Retry or reconnect with a fresh token."
+                    } else {
+                        "Sync paused. Choose Sync now to refresh this catalog."
+                    })
+                    .color(WARN),
                 );
+            } else if self.sync_problem.is_none() {
+                section(ui, "Changes since your last check");
+                if let Some(c) = &self.changes {
+                    if c.has_baseline {
+                        ui.label(format!(
+                            "{} new  ·  {} replaced  ·  {} moved  ·  {} removed",
+                            c.added, c.replaced, c.moved, c.removed
+                        ));
+                    }
+                    if c.unavailable > 0 {
+                        ui.label(muted(format!(
+                            "{} unavailable. Sync all photos to save the comparison.",
+                            c.unavailable
+                        )));
+                    } else {
+                        ui.label(muted("Counts refer to listing photos. Refreshes keep these changes visible until you mark them as seen."));
+                    }
+                }
+                ui.horizontal_wrapped(|ui|{
+                    if self.changes.as_ref().is_some_and(|c|c.count()>0) && button(ui,EYE,"View changes").clicked(){
+                        self.switch(Page::Catalog);
+                        self.gallery_scope=GalleryScope::Changed;
+                        self.dialog=None;
+                    }
+                    if self.changes.as_ref().is_none_or(|c|c.unavailable==0 && c.count()+c.removed>0)
+                        && self.photos.iter().all(|p|p.eligible())
+                        && flat(ui,CHECK,"Mark changes as seen").clicked(){
+                        match Changes::acknowledge(&store,&mut self.photos) {
+                            Ok(c)=>{
+                                self.changes=Some(c);
+                                if self.gallery_scope==GalleryScope::Changed{self.gallery_scope=GalleryScope::All;}
+                                self.message="Saved the current catalog for comparison. Your listings are unchanged.".into();
+                            }
+                            Err(e)=>self.dialog_error=Some(format!("{e:#}"))
+                        }
+                    }
+                });
             }
         } else {
             ui.label("Sync listing images for a local review. Luxor never changes your store.");
+            if let Some(domain) = &self.prefs.public_store
+                && flat(
+                    ui,
+                    X,
+                    &format!("Stop connecting to {} at startup", compact(domain, 30)),
+                )
+                .clicked()
+            {
+                self.prefs.public_store = None;
+                self.save_prefs();
+            }
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.admin_access, false, "Published products");
                 ui.selectable_value(&mut self.admin_access, true, "Admin catalog");
             });
-            section(ui, "Store domain");
+            section(ui, "Store domain or Shopify admin URL");
             ui.add(
                 TextEdit::singleline(&mut self.shop_name)
                     .desired_width(f32::INFINITY)
                     .hint_text("your-shop.myshopify.com"),
             );
+            if !self.shop_name.trim().is_empty() {
+                match Store::published(&self.shop_name) {
+                    Ok(store) if !self.admin_access || store.domain() != "mock.shop" => {
+                        ui.label(muted(format!("Connecting to {}", store.domain())));
+                    }
+                    _ => {
+                        ui.colored_label(
+                            WARN,
+                            "Use your myshopify.com domain or an admin.shopify.com/store/… URL.",
+                        );
+                    }
+                }
+            }
             if self.admin_access {
                 section(ui, "Admin API access token");
-                ui.add(
-                    TextEdit::singleline(&mut *self.token)
-                        .password(true)
-                        .desired_width(f32::INFINITY)
-                        .hint_text("Access token with read_products"),
-                );
+                token_field(ui, &mut self.token);
                 blurb(
                     ui,
                     LOCK,
@@ -563,20 +871,24 @@ impl App {
                 "https://github.com/Luxorium/product-images/blob/main/docs/shopify.md",
             );
         }
-        let old = (self.auto_sync, self.interval_minutes);
+        let old = (self.prefs.auto_sync, self.prefs.interval_minutes);
         ui.horizontal(|ui| {
-            ui.checkbox(&mut self.auto_sync, "Auto-sync while Luxor is open");
-            ui.add_enabled_ui(self.auto_sync, |ui| {
+            ui.checkbox(&mut self.prefs.auto_sync, "Auto-sync while Luxor is open");
+            ui.add_enabled_ui(self.prefs.auto_sync, |ui| {
                 ui.add(
-                    DragValue::new(&mut self.interval_minutes)
+                    DragValue::new(&mut self.prefs.interval_minutes)
                         .range(5..=1440)
                         .prefix("Every ")
                         .suffix(" min"),
                 );
             });
         });
-        if old != (self.auto_sync, self.interval_minutes) && self.store.is_some() {
-            self.next_sync = Some(Instant::now() + Duration::from_secs(60 * self.interval_minutes));
+        if old != (self.prefs.auto_sync, self.prefs.interval_minutes) {
+            self.save_prefs();
+            if self.next_sync.is_some() {
+                self.next_sync =
+                    Some(Instant::now() + Duration::from_secs(60 * self.prefs.interval_minutes));
+            }
         }
         if let Some(store) = self.store.clone() {
             ui.horizontal(|ui| {
@@ -584,9 +896,16 @@ impl App {
                     self.sync(store);
                 }
                 if button(ui, X, "Disconnect").clicked() {
-                    self.store = None;
+                    if self
+                        .store
+                        .as_ref()
+                        .is_some_and(|s| self.prefs.public_store.as_deref() == Some(s.domain()))
+                    {
+                        self.prefs.public_store = None;
+                        self.save_prefs();
+                    }
+                    self.clear_store();
                     self.photos.clear();
-                    self.next_sync = None;
                     self.shop_name.clear();
                     self.dialog = None;
                     self.switch(Page::Catalog);
@@ -598,7 +917,8 @@ impl App {
             if !self.photos.is_empty() {
                 ui.label(muted("Connecting replaces the current catalog view. Files and batches stay unchanged."));
             }
-            let enabled = !self.shop_name.trim().is_empty()
+            let enabled = Store::published(&self.shop_name)
+                .is_ok_and(|s| !self.admin_access || s.domain() != "mock.shop")
                 && (!self.admin_access || !self.token.trim().is_empty());
             if action_row(ui, SHOP, "Connect & sync", enabled) {
                 let token = std::mem::take(&mut *self.token);
@@ -614,29 +934,130 @@ impl App {
             }
         }
     }
+    fn group_form(&mut self, ui: &mut Ui, mark: Mark) {
+        let selection = &mut self.review_selection;
+        let count = selection.rows.len();
+        let mut warnings = 0;
+        let mut masks = 0;
+        let mut links = 0;
+        for &i in &selection.rows {
+            let row = &self.rows[i];
+            warnings += usize::from(row.warning());
+            masks += usize::from(row.inferred());
+            links += row.item.input.listing_count();
+        }
+        ui.label(title(
+            format!("{count} pending results  ·  {masks} new masks"),
+            17.,
+        ));
+        if links > 0 {
+            ui.label(muted(format!("This decision covers {links} selected Shopify listing photos. Nothing will be published.")));
+        }
+        if warnings > 0 {
+            blurb(
+                ui,
+                WARNING,
+                &format!(
+                    "{warnings} selected results have warnings. Check the mask, framing and image detail before approval."
+                ),
+            );
+        }
+        let approve = mark == Mark::Approved;
+        if approve {
+            ui.label("These results will be included in Export approved. Luxor verifies the saved files first.");
+            ui.checkbox(
+                &mut selection.confirmed,
+                "I’ve reviewed all selected photos.",
+            );
+        } else {
+            ui.label("Flagged results stay in this batch for another look. They are excluded from Export approved.");
+        }
+        let (icon, action) = if approve {
+            (CHECK, "Approve")
+        } else {
+            (FLAG, "Flag")
+        };
+        if action_row(
+            ui,
+            icon,
+            &format!("{action} {count}"),
+            count > 0 && (!approve || selection.confirmed),
+        ) {
+            self.mark_selected(mark);
+        }
+    }
+    fn reprocess_form(&mut self, ui: &mut Ui) {
+        let ids = self.review_indices();
+        ui.label(title(format!("{} matching inputs", ids.len()), 17.));
+        ui.label("Use the current model and standards to make a separate batch. This starts with each saved input, before edits in this batch. A batch made with Reuse cutouts starts from those cutouts.");
+        ui.label(muted(format!(
+            "{}  ·  {}",
+            self.model_label,
+            layout_text(&self.prefs.preset)
+        )));
+        if self.options.keep_alpha {
+            ui.label(muted("Existing transparency will be preserved. To try a model on these images, disable the transparency shortcut under Local models."));
+        }
+        if let Some(adapter) = &self.options.adapter {
+            blurb(
+                ui,
+                WARNING,
+                &format!("Runs your trusted executable: {}", adapter.display()),
+            );
+        } else if self.options.model != "alpha" && self.options.model != "frame" {
+            blurb(
+                ui,
+                AI,
+                "Only run models you trust. Missing Hub weights will be downloaded on first use.",
+            );
+        }
+        ui.label(muted("Earlier results, corrections and decisions stay in the current batch. Changed source files are rejected."));
+        section(ui, "Save a new batch in");
+        ui.add(Label::new(muted(self.prefs.folder.display().to_string())).truncate())
+            .on_hover_text(self.prefs.folder.display().to_string());
+        ui.horizontal(|ui| {
+            if flat(ui, AI, "Change model").clicked() {
+                self.modal(Dialog::Model);
+            }
+            if flat(ui, RULES, "Edit standards").clicked() {
+                self.modal(Dialog::Standards);
+            }
+        });
+        if action_row(ui, PLAY, "Create new batch", !ids.is_empty()) {
+            self.reprocess();
+        }
+    }
     fn run_form(&mut self, ui: &mut Ui) {
         let opts = self.options_for_selection();
         let n = self.selected();
-        ui.label(title(
-            format!("{n} selected  ·  {}", model_name(&opts)),
-            17.,
-        ));
+        let label = if opts == self.options {
+            &self.model_label
+        } else {
+            "Use transparency"
+        };
+        ui.label(title(format!("{n} selected  ·  {label}"), 17.));
         ui.label(muted(layout_text(&self.prefs.preset)));
         if self.store.is_some() {
             let unique = self
                 .photos
                 .iter()
                 .filter(|p| p.selected && p.eligible())
-                .filter_map(|p| p.input.as_ref().map(|i| &i.path))
+                .filter_map(|p| p.input.as_ref().map(|i| i.shared_key()))
                 .collect::<std::collections::BTreeSet<_>>()
                 .len();
             if unique < n {
-                ui.checkbox(
-                    &mut self.group_shared,
-                    format!("Process shared images once  ·  {unique} unique photos"),
-                );
+                let unit = if unique == 1 { "photo" } else { "photos" };
+                if ui
+                    .checkbox(
+                        &mut self.prefs.group_shared,
+                        format!("Process shared images once  ·  {unique} unique {unit}"),
+                    )
+                    .changed()
+                {
+                    self.save_prefs();
+                }
                 ui.label(muted(
-                    "The approved export keeps the links to all selected listings.",
+                    "Identical files share one result. The approved export keeps all selected listing references.",
                 ));
             }
         }
@@ -646,14 +1067,20 @@ impl App {
                 GOOD,
                 "Every selected image has transparent padding. This batch can skip the model.",
             );
-        } else if opts.model == "birefnet" || opts.model == "modnet" {
+        } else if matches!(opts.model.as_str(), "birefnet" | "birefnet-512" | "modnet") {
             blurb(
                 ui,
                 AI,
-                if opts.model == "birefnet" {
-                    "BiRefNet Lite runs locally. First use downloads 214 MiB of model weights from Hugging Face."
-                } else {
-                    "MODNet runs locally. First use downloads 25 MiB of model weights from Hugging Face."
+                match opts.model.as_str() {
+                    "birefnet-512" => {
+                        "BiRefNet Lite 512 runs locally. First use downloads 183 MiB from Hugging Face."
+                    }
+                    "birefnet" => {
+                        "BiRefNet Lite 1024 uses substantial memory. Allow at least 8 GiB free. First use downloads 214 MiB from Hugging Face."
+                    }
+                    _ => {
+                        "MODNet runs locally. First use downloads 25 MiB of model weights from Hugging Face."
+                    }
                 },
             );
         } else if let Some(program) = opts.adapter.as_ref() {
@@ -701,6 +1128,84 @@ impl App {
             self.run(false);
         }
     }
+    fn listings(&mut self, ui: &mut Ui, n: usize) {
+        let Some(row) = self.rows.get(n) else {
+            ui.close();
+            return;
+        };
+        let input = &row.item.input;
+        ui.add(Label::new(title(&input.label, 17.)).truncate())
+            .on_hover_text(&input.label);
+        ui.label(muted("These are the selected listing photos at the time of processing. One review decision applies to all of them. Check live positions before making any changes in Shopify."));
+        ui.add(
+            TextEdit::singleline(&mut self.listing_search)
+                .desired_width(f32::INFINITY)
+                .hint_text("Search by product, handle or ID"),
+        );
+        let term = self.listing_search.trim().to_lowercase();
+        let matches: Vec<_> = input
+            .placements
+            .iter()
+            .filter(|p| {
+                term.is_empty()
+                    || p.title.to_lowercase().contains(&term)
+                    || p.handle.to_lowercase().contains(&term)
+                    || p.media_id.to_lowercase().contains(&term)
+                    || p.product_id.to_lowercase().contains(&term)
+            })
+            .collect();
+        if input.placements.is_empty() {
+            // Earlier batch formats stored the ID pairs without product labels.
+            for pair in input.listing.iter().chain(&input.other_listings) {
+                if pair.to_lowercase().contains(&term) {
+                    ui.label(pair);
+                }
+            }
+            return;
+        }
+        ui.label(muted(format!(
+            "{} of {} listing photos",
+            matches.len(),
+            input.listing_count()
+        )));
+        let height = (ui.ctx().content_rect().height() - 336.).clamp(145., 425.);
+        ScrollArea::vertical()
+            .id_salt(("listing-links", n, &term))
+            .max_height(height)
+            .show_rows(ui, 58., matches.len(), |ui, range| {
+                for &p in &matches[range] {
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), 58.),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            let width = (ui.available_width() - 88.).max(150.);
+                            ui.vertical(|ui| {
+                                ui.set_width(width);
+                                ui.spacing_mut().item_spacing.y = 2.;
+                                ui.add(Label::new(title(&p.title, 15.)).truncate())
+                                    .on_hover_text(&p.title);
+                                let pos = if p.first_photo {
+                                    format!("First photo · #{}", p.position)
+                                } else {
+                                    format!("Photo #{}", p.position)
+                                };
+                                ui.add(
+                                    Label::new(muted(format!("{pos}  ·  {}", p.handle))).truncate(),
+                                )
+                                .on_hover_text(format!(
+                                    "{}\n{}\n{}",
+                                    p.store, p.product_id, p.media_id
+                                ));
+                            });
+                            if let Some(url) = crate::shopify::admin_url(&p.store, &p.product_id) {
+                                ui.hyperlink_to("Open", url)
+                                    .on_hover_text("Open this product in Shopify admin");
+                            }
+                        },
+                    );
+                }
+            });
+    }
     fn inspect(&mut self, ui: &mut Ui, n: usize) {
         let Some(photo) = self.photos.get_mut(n) else {
             ui.close();
@@ -708,6 +1213,24 @@ impl App {
         };
         let State(icon, label, fg, bg) = audit_status(photo);
         ui.label(title(photo.title(), 17.));
+        if let Some(listing) = &photo.listing {
+            let position = if listing.first_photo {
+                "First photo"
+            } else {
+                "Additional photo"
+            };
+            let usage = match listing.uses {
+                1 => "Only on this product".to_owned(),
+                n => format!("Shared by {n} products"),
+            };
+            ui.label(muted(format!(
+                "{position}  ·  Gallery position {}  ·  {usage}",
+                listing.position
+            )));
+            if let Some(change) = photo.change {
+                badge(ui, SYNC, change.label(), BLUE, ICE);
+            }
+        }
         ui.horizontal(|ui| {
             badge(ui, icon, label, fg, bg);
             if let Some(info) = &photo.inspection {
@@ -725,6 +1248,14 @@ impl App {
             checker(ui.painter(), rect, 14.);
             if let Some(tex) = self.thumbs.get(&input.path, true) {
                 paint_texture(ui.painter(), &tex, fit(rect, tex.size_vec2()));
+            } else if self.thumbs.failed(&input.path, true) {
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "Preview unavailable",
+                    display(16.),
+                    RED,
+                );
             }
             if let Some([l, t, r, b]) = photo.inspection.as_ref().and_then(|i| i.bounds) {
                 ui.label(muted(format!("Visible area  ·  {} × {} px", r - l, b - t)));
@@ -737,9 +1268,9 @@ impl App {
             ui.label(why);
         }
         if let Some((listing, store)) = photo.listing.as_ref().zip(self.store.as_ref())
-            && store.domain() != "mock.shop"
+            && let Some(url) = listing.admin_url(store)
         {
-            ui.hyperlink_to("Open product in Shopify", listing.admin_url(store));
+            ui.hyperlink_to("Open product in Shopify", url);
         }
         if photo.eligible()
             && action_row(
@@ -769,7 +1300,7 @@ impl App {
             ),
             (
                 "3   Process and review",
-                "Select photos and press Ctrl / Cmd + Enter. Open a result and use ← / → to compare photos, A to approve and F to flag. Corrections create a new revision.",
+                "Select photos and press Ctrl / Cmd + Enter. Open a result and use ← / → to compare photos, A to approve and F to flag. Shift + A / F also advances. In Review, use the checkboxes to decide on a group. Shift-click to select a range. New masks shows every model or adapter cutout.",
             ),
             (
                 "4   Export approved images",
@@ -793,7 +1324,7 @@ impl App {
         });
         if flat(ui, FOLDER, "Show local app data").clicked() {
             match crate::app_data().and_then(|dir| {
-                std::fs::create_dir_all(&dir)?;
+                crate::create_private_dir(&dir, true)?;
                 Ok(dir)
             }) {
                 Ok(dir) => self.open_folder(&dir),

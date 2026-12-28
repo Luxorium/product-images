@@ -5,16 +5,35 @@ use image::{
     imageops::{self, FilterType},
 };
 use ort::{
+    environment::Environment,
     ep,
     session::Session,
     value::{Tensor, TensorElementType},
 };
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Mutex,
+};
 
 pub(super) struct Network {
     session: Session,
     transform: Transform,
     size: [u32; 2],
+}
+
+/// ORT permits one environment for the life of this process. Sessions are
+/// per batch and may use different models, thread counts and accelerators.
+fn environment() -> Result<Environment> {
+    static CURRENT: Mutex<Option<Environment>> = Mutex::new(None);
+    let mut current = CURRENT
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Restart Luxor to reinitialize ONNX Runtime"))?;
+    if let Some(env) = current.as_ref() {
+        return Ok(env.clone());
+    }
+    let env = ort::init_from(library()?)?.with_telemetry(false).build()?;
+    *current = Some(env.clone());
+    Ok(env)
 }
 
 fn library() -> Result<PathBuf> {
@@ -78,12 +97,28 @@ fn size_for(shape: &[i64], cfg: &Transform) -> Result<[u32; 2]> {
 }
 
 impl Network {
+    pub fn transform_hash(&self) -> Result<String> {
+        Ok(crate::hub::hex(&serde_json::to_vec(&(
+            &self.transform,
+            self.size,
+        ))?))
+    }
     pub fn open(path: &Path, config: Option<Transform>, opt: &Options) -> Result<Self> {
-        let env = ort::init_from(library()?)?.with_telemetry(false).build()?;
+        let env = environment()?;
         let mut builder = Session::builder(&env)?
             .with_intra_threads(opt.threads)
-            .map_err(|e| anyhow::anyhow!("Configuring threads: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("Configuring threads: {e}"))?
+            .with_intra_op_spinning(false)
+            .map_err(|e| anyhow::anyhow!("Configuring CPU worker threads: {e}"))?;
         let provider = match opt.device {
+            // Large segmentation networks can have multi-gigabyte temporary
+            // tensors. Return these after each pass instead of growing a pool.
+            Device::Cpu if path.metadata()?.len() >= 100 * 1024 * 1024 => {
+                builder = builder
+                    .with_memory_pattern(false)
+                    .map_err(|e| anyhow::anyhow!("Configuring memory reuse: {e}"))?;
+                Some(ep::CPU::default().with_arena_allocator(false).build())
+            }
             Device::Cpu => None,
             Device::Cuda => Some(ep::CUDA::default().build()),
             Device::Coreml => {

@@ -15,6 +15,8 @@ use std::{
 };
 
 pub const GENERAL: &str = "hf://onnx-community/BiRefNet_lite-ONNX@de15b22ba131738a16dff04aab8bdf8dc32e3ac1/onnx/model.onnx";
+pub const COMPACT: &str =
+    "hf://studioludens/birefnet-lite-512@962e67969ec6acec9c19fab76acee4f5e22e990c/onnx/model.onnx";
 pub const PORTRAIT: &str =
     "hf://Xenova/modnet@fa2fa546052fba4c08921230a26cc69a333fca12/onnx/model.onnx";
 
@@ -101,6 +103,27 @@ struct Card {
     transform: Option<Transform>,
 }
 
+impl Card {
+    fn read(path: &Path) -> Result<Self> {
+        let metadata = path
+            .metadata()
+            .context("Cannot find the model descriptor")?;
+        ensure!(
+            metadata.is_file() && metadata.len() < 128 * 1024,
+            "Choose a model descriptor smaller than 128 KiB"
+        );
+        let card: Self =
+            serde_json::from_slice(&fs::read(path)?).context("Invalid model descriptor")?;
+        ensure!(
+            !card.name.trim().is_empty()
+                && card.name.chars().count() <= 160
+                && !card.name.chars().any(char::is_control),
+            "Use a short, single-line model name"
+        );
+        Ok(card)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Options {
     pub model: String,
@@ -129,6 +152,48 @@ pub struct Identity {
     pub name: String,
     pub sha256: Option<String>,
     pub device: Option<Device>,
+    /// Changes to preprocessing, output selection or mask cleanup also change results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_sha256: Option<String>,
+}
+
+impl Options {
+    /// Resolve a label when selecting the model, without downloading or loading weights.
+    pub fn display_name(&self) -> String {
+        if self.adapter.is_some() {
+            return "Local adapter".into();
+        }
+        let source = self.model.trim();
+        match source {
+            "birefnet-512" => "BiRefNet Lite 512".into(),
+            "birefnet" => "BiRefNet Lite".into(),
+            "alpha" => "Use transparency".into(),
+            "frame" => "Keep background".into(),
+            "modnet" => "MODNet".into(),
+            _ if is_hub(source) => hub::Reference::parse(source)
+                .map(|r| r.repo)
+                .unwrap_or_else(|_| "Hugging Face model".into()),
+            _ => {
+                let path = Path::new(source);
+                let descriptor = if path.is_dir() {
+                    path.join("model.json")
+                } else {
+                    path.to_path_buf()
+                };
+                if descriptor
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("json"))
+                    && let Ok(card) = Card::read(&descriptor)
+                {
+                    return card.name;
+                }
+                path.file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        }
+    }
 }
 
 enum Source {
@@ -145,6 +210,15 @@ pub struct Engine {
 
 impl Engine {
     pub fn load(options: &Options, progress: &mut dyn FnMut(String)) -> Result<Self> {
+        Self::load_controlled(options, &crate::batch::Controls::default(), progress)
+    }
+
+    pub(crate) fn load_controlled(
+        options: &Options,
+        ctrl: &crate::batch::Controls,
+        progress: &mut dyn FnMut(String),
+    ) -> Result<Self> {
+        ensure!(ctrl.ready(), "Stopped");
         ensure!(
             (1..=64).contains(&options.threads),
             "Use 1–64 inference threads"
@@ -164,6 +238,7 @@ impl Engine {
                 ),
                 sha256: Some(hub::digest(&path)?),
                 device: None,
+                transform_sha256: None,
             };
             return Ok(Self {
                 inner: Source::Adapter(path),
@@ -187,12 +262,26 @@ impl Engine {
                     name: name.into(),
                     sha256: None,
                     device: None,
+                    transform_sha256: None,
                 },
             });
         }
         ensure!(!source.is_empty(), "Select a model first");
         let path = Path::new(source);
         let mut card = match source {
+            "birefnet-512" => Card {
+                name: "BiRefNet Lite 512".into(),
+                model: COMPACT.into(),
+                sha256: Some(
+                    "1cb0fb360dadd15af77c639085d77a9df67db0c64315560c3de005f676345ac2".into(),
+                ),
+                transform: Some(Transform {
+                    activation: Activation::Sigmoid,
+                    size: Some([512, 512]),
+                    floor: 1,
+                    ..Default::default()
+                }),
+            },
             "birefnet" => Card {
                 name: "BiRefNet Lite".into(),
                 model: GENERAL.into(),
@@ -219,18 +308,18 @@ impl Engine {
                     ..Default::default()
                 }),
             },
-            _ if path.is_dir() || source.ends_with(".json") => {
+            _ if !is_hub(source)
+                && (path.is_dir()
+                    || path
+                        .extension()
+                        .is_some_and(|x| x.eq_ignore_ascii_case("json"))) =>
+            {
                 let p = if path.is_dir() {
                     path.join("model.json")
                 } else {
                     path.to_path_buf()
                 };
-                ensure!(
-                    p.metadata()?.len() < 128 * 1024,
-                    "Model descriptor is too large"
-                );
-                let mut c: Card =
-                    serde_json::from_slice(&fs::read(&p)?).context("Invalid model descriptor")?;
+                let mut c = Card::read(&p)?;
                 if !is_hub(&c.model) {
                     let local = p
                         .parent()
@@ -267,7 +356,7 @@ impl Engine {
             hub::check_sha(h)?;
         }
         let location = if is_hub(&card.model) {
-            hub::fetch(&card.model, card.sha256.as_deref(), progress)?
+            hub::fetch_controlled(&card.model, card.sha256.as_deref(), ctrl, progress)?
         } else {
             ensure!(
                 card.model.to_ascii_lowercase().ends_with(".onnx"),
@@ -276,6 +365,7 @@ impl Engine {
             PathBuf::from(card.model)
         };
         progress(format!("Loading {}…", card.name));
+        ensure!(ctrl.ready(), "Stopped");
         let actual =
             hub::digest(&location).with_context(|| format!("Reading {}", location.display()))?;
         if let Some(h) = &card.sha256 {
@@ -284,13 +374,16 @@ impl Engine {
                 "The model does not match the expected SHA-256"
             );
         }
+        ensure!(ctrl.ready(), "Stopped");
         let network = onnx::Network::open(&location, card.transform, options)?;
+        let transform_sha256 = Some(network.transform_hash()?);
         Ok(Self {
             inner: Source::Onnx(Box::new(network)),
             identity: Identity {
                 name: card.name,
                 sha256: Some(actual),
                 device: Some(options.device),
+                transform_sha256,
             },
         })
     }

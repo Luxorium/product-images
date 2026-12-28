@@ -1,11 +1,14 @@
 //! Read-only Shopify GraphQL. Credentials live in memory. CDN requests have no Admin headers.
+mod limits;
 use crate::{
     app_data,
     audit::Inspection,
-    batch::{Controls, Input, write_new},
+    batch::{Controls, Input, Placement, write_new},
     hub, imaging,
 };
 use anyhow::{Context, Result, bail, ensure};
+pub use limits::TemporaryFailure;
+use limits::{Budget, retry, retry_after};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -15,7 +18,7 @@ use std::{
     path::PathBuf,
     sync::Arc,
     thread,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use url::Url;
 use zeroize::Zeroizing;
@@ -41,20 +44,47 @@ pub struct Listing {
     pub title: String,
     pub handle: String,
     pub position: usize,
+    /// First image, even when a video precedes it in the product gallery.
+    pub first_photo: bool,
+    /// Number of different products that reference this media ID.
+    pub uses: usize,
     pub revision: String,
     pub url: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct Catalog {
+    pub photos: Vec<Listing>,
+    pub coverage: Coverage,
+}
+
+#[derive(Clone, Default, Debug, Serialize)]
+pub struct Coverage {
+    pub products: usize,
+    pub unique_media: usize,
+    pub without_images: Vec<MissingPhotos>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct MissingPhotos {
+    pub product_id: String,
+    pub title: String,
+    pub handle: String,
+}
+
+pub fn admin_url(shop: &str, product_id: &str) -> Option<String> {
+    let host = domain(shop).ok()?;
+    let id = product_id.strip_prefix("gid://shopify/Product/")?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| format!("https://{host}/admin/products/{id}"))
 }
 
 impl Listing {
     pub fn key(&self) -> String {
         format!("{} / {}", self.product_id, self.media_id)
     }
-    pub fn admin_url(&self, store: &Store) -> String {
-        format!(
-            "https://{}/admin/products/{}",
-            store.domain,
-            self.product_id.rsplit('/').next().unwrap_or_default()
-        )
+    pub fn admin_url(&self, store: &Store) -> Option<String> {
+        admin_url(store.domain(), &self.product_id)
     }
     pub fn cache_path(&self, store: &Store) -> Result<PathBuf> {
         let url = self
@@ -85,12 +115,22 @@ impl Listing {
             .join(&store.domain)
             .join(format!("{key}.image")))
     }
-    fn input(&self, path: PathBuf) -> Input {
+    fn input(&self, store: &Store, path: PathBuf, sha256: String) -> Input {
         Input {
             path,
+            source_sha256: Some(sha256),
             label: format!("{}-{:02}", self.handle, self.position),
             listing: Some(self.key()),
             other_listings: Vec::new(),
+            placements: vec![Placement {
+                store: store.domain.clone(),
+                product_id: self.product_id.clone(),
+                media_id: self.media_id.clone(),
+                title: self.title.clone(),
+                handle: self.handle.clone(),
+                position: self.position,
+                first_photo: self.first_photo,
+            }],
         }
     }
 }
@@ -100,7 +140,7 @@ pub struct SyncImages<'a> {
     store: &'a Store,
     cdn: ureq::Agent,
     background: Option<[u8; 3]>,
-    seen: HashMap<PathBuf, Inspection>,
+    seen: HashMap<PathBuf, Result<CachedInspection, String>>,
 }
 impl<'a> SyncImages<'a> {
     pub fn new(store: &'a Store, background: Option<[u8; 3]>) -> Self {
@@ -114,42 +154,96 @@ impl<'a> SyncImages<'a> {
     pub fn check(&mut self, row: &Listing, ctrl: &Controls) -> Result<(Input, Inspection)> {
         ensure!(ctrl.ready(), "Sync stopped");
         let path = row.cache_path(self.store)?;
-        if let Some(info) = self.seen.get(&path) {
-            return Ok((row.input(path), info.clone()));
-        }
-        let (input, info) = self
-            .store
-            .download_checked(row, &self.cdn, ctrl, self.background)?;
-        self.seen.insert(path, info.clone());
-        Ok((input, info))
+        let cached = self
+            .seen
+            .entry(path.clone())
+            .or_insert_with(|| {
+                self.store
+                    .cached_photo(row, &path, &self.cdn, ctrl, self.background)
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .clone()
+            .map_err(anyhow::Error::msg)?;
+        Ok((
+            row.input(self.store, path, cached.sha256),
+            cached.inspection,
+        ))
     }
+}
+
+/// Two independent CDN connections. All occurrences of one file stay on the
+/// same worker. Short bounded queues preserve gallery order and backpressure.
+pub fn inspect_catalog(
+    store: &Store,
+    rows: &[Listing],
+    background: Option<[u8; 3]>,
+    ctrl: &Controls,
+    mut emit: impl FnMut(usize, &Listing, Result<(Input, Inspection)>) -> Result<()>,
+) -> Result<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut lanes = HashMap::new();
+    let mut assigned = [Vec::new(), Vec::new()];
+    let mut order = Vec::with_capacity(rows.len());
+    for row in rows {
+        let next = lanes.len() % 2;
+        let lane = *lanes.entry(&row.media_id).or_insert(next);
+        assigned[lane].push(row);
+        order.push(lane);
+    }
+    thread::scope(|scope| {
+        let queues = assigned.map(|items| {
+            let (tx, rx) = std::sync::mpsc::sync_channel(4);
+            scope.spawn(move || {
+                let mut images = SyncImages::new(store, background);
+                for listing in items {
+                    if !ctrl.ready() || tx.send(images.check(listing, ctrl)).is_err() {
+                        break;
+                    }
+                }
+            });
+            rx
+        });
+        for (index, lane) in order.into_iter().enumerate() {
+            let result = queues[lane].recv();
+            ensure!(ctrl.ready(), "Sync stopped");
+            let photo = result.context("Photo reader stopped unexpectedly")?;
+            if let Err(e) = emit(index, &rows[index], photo) {
+                ctrl.cancel();
+                return Err(e);
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Reopening a large store can check a hash much faster than decoding each photo.
 /// Only an inspection of these exact bytes can be reused; URLs and tokens stay out.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct CachedInspection {
     sha256: String,
     inspection: Inspection,
 }
 
 impl CachedInspection {
-    fn load(path: &std::path::Path, background: Option<[u8; 3]>) -> Result<Inspection> {
+    fn load(path: &std::path::Path, background: Option<[u8; 3]>) -> Result<Self> {
         let meta = fs::symlink_metadata(path)?;
         ensure!(
             meta.is_file() && meta.len() <= imaging::MAX_INPUT_BYTES,
             "Invalid cached image"
         );
+        let sha256 = hub::digest(path)?;
         let info = path.with_extension("inspection.json");
         if fs::symlink_metadata(&info).is_ok_and(|m| m.is_file() && m.len() < 16384)
             && let Ok(bytes) = fs::read(&info)
             && let Ok(cached) = serde_json::from_slice::<Self>(&bytes)
         {
             ensure!(
-                cached.sha256 == hub::digest(path)?,
+                cached.sha256 == sha256,
                 "Cached photo changed. Move the changed copy out of the cache and sync again."
             );
-            let s = cached.inspection;
+            let s = &cached.inspection;
             let [w, h] = s.dimensions;
             if w > 0
                 && h > 0
@@ -157,10 +251,13 @@ impl CachedInspection {
                     .is_none_or(|[x, y, r, b]| x < r && r <= w && y < b && b <= h)
                 && (s.transparency || s.solid == background)
             {
-                return Ok(s);
+                return Ok(cached);
             }
         }
-        Ok(Inspection::read(path, background)?.0)
+        Ok(Self {
+            sha256,
+            inspection: Inspection::read(path, background)?.0,
+        })
     }
 }
 
@@ -222,7 +319,14 @@ impl Page {
 fn domain(text: &str) -> Result<String> {
     let clean = text.trim().trim_end_matches('/').to_ascii_lowercase();
     let clean = clean.strip_prefix("https://").unwrap_or(&clean);
-    let name = clean.strip_suffix(".myshopify.com").unwrap_or(clean);
+    // A merchant can paste the address of a screen they already have open.
+    // Extract only the store ID. Never request the supplied URL or forward
+    // its path, query, or fragment to either Shopify API.
+    let name = if let Some(rest) = clean.strip_prefix("admin.shopify.com/store/") {
+        rest.split(['/', '?', '#']).next().unwrap_or_default()
+    } else {
+        clean.strip_suffix(".myshopify.com").unwrap_or(clean)
+    };
     ensure!(
         (1..=63).contains(&name.len())
             && name
@@ -230,7 +334,7 @@ fn domain(text: &str) -> Result<String> {
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
             && !name.starts_with('-')
             && !name.ends_with('-'),
-        "Enter the store name or its exact myshopify.com domain"
+        "Use the myshopify.com domain from Settings → Domains, or paste an admin.shopify.com/store/… link"
     );
     Ok(format!("{name}.myshopify.com"))
 }
@@ -252,12 +356,63 @@ fn validate_cdn(raw: &str, shop: &str) -> Result<()> {
     Ok(())
 }
 
-fn retry(ctrl: &Controls, attempt: u32) -> Result<()> {
-    for _ in 0..(10 << attempt) {
-        ensure!(!ctrl.cancelled(), "Sync stopped");
-        thread::sleep(Duration::from_millis(100));
+/// Queries and photo GETs are read-only. A reset can also happen *after* the
+/// headers, especially while streaming a large original on a reused connection.
+/// Drop partial bytes and retry the whole request, retaining TLS verification.
+fn response_bytes(
+    response: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    limit: u64,
+    ctrl: &Controls,
+    attempt: u32,
+    context: &'static str,
+) -> Result<Option<(u16, Vec<u8>)>> {
+    let mut cooldown = Duration::ZERO;
+    let read = response.and_then(|mut r| {
+        let status = r.status().as_u16();
+        if status != 200 {
+            cooldown = r
+                .headers()
+                .get("retry-after")
+                .and_then(|s| retry_after(s.to_str().ok()?, SystemTime::now()))
+                .unwrap_or_default();
+            return Ok((status, Vec::new()));
+        }
+        let expected = r
+            .headers()
+            .get("content-length")
+            .and_then(|s| s.to_str().ok()?.parse::<u64>().ok());
+        let bytes = r.body_mut().with_config().limit(limit).read_to_vec()?;
+        if expected.is_some_and(|n| n != bytes.len() as u64) {
+            return Err(ureq::Error::Io(std::io::ErrorKind::UnexpectedEof.into()));
+        }
+        Ok((status, bytes))
+    });
+    match read {
+        Ok((429 | 500..=599, _)) => {
+            retry(ctrl, attempt, cooldown)?;
+            Ok(None)
+        }
+        Ok(reply) => Ok(Some(reply)),
+        Err(
+            ureq::Error::Io(_)
+            | ureq::Error::Timeout(_)
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::HostNotFound
+            | ureq::Error::BodyStalled
+            | ureq::Error::Protocol(_),
+        ) => {
+            if attempt >= 3 {
+                return Err(TemporaryFailure(context).into());
+            }
+            retry(ctrl, attempt, Duration::ZERO)?;
+            Ok(None)
+        }
+        Err(ureq::Error::BodyExceedsLimit(_)) => bail!(
+            "Shopify response exceeds the {} MiB limit",
+            limit / (1024 * 1024)
+        ),
+        Err(_) => bail!("{context}"),
     }
-    Ok(())
 }
 
 impl Store {
@@ -299,6 +454,7 @@ impl Store {
     pub fn client(&self) -> ureq::Agent {
         let builder = ureq::Agent::config_builder()
             .https_only(true)
+            .user_agent(concat!("Luxor-Product-Images/", env!("CARGO_PKG_VERSION")))
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(75)))
             .timeout_connect(Some(Duration::from_secs(15)))
@@ -327,8 +483,10 @@ impl Store {
         ctrl: &Controls,
         query: &str,
         variables: Value,
+        budget: &mut Budget,
     ) -> Result<Value> {
         let endpoint = self.endpoint();
+        let gallery = query == MORE;
         let query = match (self.admin(), query) {
             (false, CATALOG) => PUBLISHED,
             (false, MORE) => GALLERY,
@@ -337,7 +495,7 @@ impl Store {
         };
         let bytes = serde_json::to_vec(&json!({"query":query,"variables":variables}))?;
         for attempt in 0..5 {
-            ensure!(!ctrl.cancelled(), "Sync stopped");
+            budget.ready(gallery, ctrl)?;
             let mut request = client
                 .post(&endpoint)
                 .header("Content-Type", "application/json");
@@ -347,10 +505,17 @@ impl Store {
                 secret.set_sensitive(true);
                 request = request.header("X-Shopify-Access-Token", secret);
             }
-            let mut response = request.send(bytes.as_slice()).map_err(|_| {
-                anyhow::anyhow!("Could not reach Shopify. Check your connection and store name.")
-            })?;
-            match response.status().as_u16() {
+            let Some((status, body)) = response_bytes(
+                request.send(bytes.as_slice()),
+                8 * 1024 * 1024,
+                ctrl,
+                attempt,
+                "Could not read the Shopify catalog. Check your connection and store name.",
+            )?
+            else {
+                continue;
+            };
+            match status {
                 200 => {}
                 401 | 403 if !self.admin() => bail!(
                     "Shopify refused public catalog access. Check the store domain or use an Admin token."
@@ -358,25 +523,17 @@ impl Store {
                 401 | 403 => {
                     bail!("Shopify refused access. Reconnect with a valid read_products token.")
                 }
-                429 | 500..=599 => {
-                    retry(ctrl, attempt)?;
-                    continue;
-                }
                 s => bail!("Shopify HTTP {s}. Check your myshopify.com domain and API access."),
             }
-            let mut reply: Value = serde_json::from_slice(
-                &response
-                    .body_mut()
-                    .with_config()
-                    .limit(8 * 1024 * 1024)
-                    .read_to_vec()?,
-            )?;
+            let mut reply: Value =
+                serde_json::from_slice(&body).context("Invalid Shopify catalog response")?;
+            budget.observe(gallery, &reply);
             if let Some(errors) = reply["errors"].as_array().filter(|e| !e.is_empty()) {
                 if errors
                     .iter()
                     .all(|e| e["extensions"]["code"] == "THROTTLED")
                 {
-                    retry(ctrl, attempt)?;
+                    retry(ctrl, attempt, Duration::ZERO)?;
                     continue;
                 }
                 if !self.admin() {
@@ -394,13 +551,21 @@ impl Store {
             );
             return Ok(reply["data"].take());
         }
-        bail!("Shopify is busy or rate-limited; retry the sync later")
+        Err(TemporaryFailure("Shopify is busy or rate-limited; retry the sync later").into())
     }
     pub fn catalog(&self, ctrl: &Controls, progress: impl FnMut(usize)) -> Result<Vec<Listing>> {
+        Ok(self.catalog_with_coverage(ctrl, progress)?.photos)
+    }
+    pub fn catalog_with_coverage(
+        &self,
+        ctrl: &Controls,
+        progress: impl FnMut(usize),
+    ) -> Result<Catalog> {
         let client = self.client();
+        let mut budget = Budget::default();
         pages(
             ctrl,
-            |query, vars| self.query(&client, ctrl, query, vars),
+            |query, vars| self.query(&client, ctrl, query, vars, &mut budget),
             progress,
         )
     }
@@ -416,6 +581,20 @@ impl Store {
     ) -> Result<(Input, Inspection)> {
         ensure!(ctrl.ready(), "Sync stopped");
         let file = row.cache_path(self)?;
+        let cached = self.cached_photo(row, &file, cdn, ctrl, background)?;
+        Ok((row.input(self, file, cached.sha256), cached.inspection))
+    }
+    fn cached_photo(
+        &self,
+        row: &Listing,
+        file: &std::path::Path,
+        cdn: &ureq::Agent,
+        ctrl: &Controls,
+        background: Option<[u8; 3]>,
+    ) -> Result<CachedInspection> {
+        if file.try_exists()? {
+            return CachedInspection::load(file, background);
+        }
         let url = row
             .url
             .as_deref()
@@ -427,58 +606,48 @@ impl Store {
         });
         #[cfg(test)]
         let url = test_url.as_deref().unwrap_or(url);
-        let mut inspection = None;
-        if !file.is_file() {
-            fs::create_dir_all(file.parent().context("Invalid image cache folder")?)?;
-            for attempt in 0..4 {
-                ensure!(!ctrl.cancelled(), "Sync stopped");
-                // Advertising WebP or AVIF invites Shopify to transcode a compliant
-                // PNG. Request the original representation and inspect its bytes.
-                let mut response = cdn
-                    .get(url)
-                    .header("Accept", "*/*")
-                    .call()
-                    .map_err(|_| anyhow::anyhow!("Cannot download Shopify image"))?;
-                match response.status().as_u16() {
-                    200 => {}
-                    429 | 500..=599 => {
-                        retry(ctrl, attempt)?;
-                        continue;
-                    }
-                    n => bail!("Shopify image HTTP {n}"),
+        crate::create_private_dir(file.parent().context("Invalid image cache folder")?, true)?;
+        for attempt in 0..4 {
+            ensure!(ctrl.ready(), "Sync stopped");
+            // Advertising WebP or AVIF invites Shopify to transcode a compliant
+            // PNG. Request the original representation and inspect its bytes.
+            let response = cdn.get(url).header("Accept", "*/*").call();
+            let Some((status, bytes)) = response_bytes(
+                response,
+                imaging::MAX_INPUT_BYTES,
+                ctrl,
+                attempt,
+                "Cannot read the Shopify image. Check your connection and sync again.",
+            )?
+            else {
+                continue;
+            };
+            ensure!(status == 200, "Shopify image HTTP {status}");
+            let im = imaging::decode(&bytes)
+                .context("Shopify returned an unreadable or unsupported image")?
+                .into_rgba8();
+            ensure!(ctrl.ready(), "Sync stopped");
+            let measured = Inspection::measure(&im, image::guess_format(&bytes)?, background);
+            let cache = CachedInspection {
+                sha256: hub::hex(&bytes),
+                inspection: measured,
+            };
+            if let Err(error) = write_new(file, |w| Ok(w.write_all(&bytes)?)) {
+                // Another Luxor window may have finished the same download.
+                if !fs::symlink_metadata(file)
+                    .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+                    || hub::digest(file)? != cache.sha256
+                {
+                    return Err(error);
                 }
-                let bytes = response
-                    .body_mut()
-                    .with_config()
-                    .limit(imaging::MAX_INPUT_BYTES)
-                    .read_to_vec()?;
-                let im = imaging::decode(&bytes)
-                    .context("Shopify returned an unreadable or unsupported image")?
-                    .into_rgba8();
-                ensure!(ctrl.ready(), "Sync stopped");
-                let measured = Inspection::measure(&im, image::guess_format(&bytes)?, background);
-                write_new(&file, |w| Ok(w.write_all(&bytes)?))?;
-                let cache = CachedInspection {
-                    sha256: hub::hex(&bytes),
-                    inspection: measured,
-                };
-                // Inspection metadata is optional. A missing sidecar costs a decode.
-                let _ = write_new(&file.with_extension("inspection.json"), |w| {
-                    Ok(serde_json::to_writer(w, &cache)?)
-                });
-                inspection = Some(cache.inspection);
-                break;
             }
-            ensure!(
-                file.is_file(),
-                "Shopify image download failed after several attempts"
-            );
+            // Inspection metadata is optional. A missing sidecar costs a decode.
+            let _ = write_new(&file.with_extension("inspection.json"), |w| {
+                Ok(serde_json::to_writer(w, &cache)?)
+            });
+            return Ok(cache);
         }
-        let info = match inspection {
-            Some(info) => info,
-            None => CachedInspection::load(&file, background)?,
-        };
-        Ok((row.input(file), info))
+        bail!("Shopify image download failed after several attempts")
     }
 }
 
@@ -486,10 +655,12 @@ fn pages(
     ctrl: &Controls,
     mut query: impl FnMut(&str, Value) -> Result<Value>,
     mut progress: impl FnMut(usize),
-) -> Result<Vec<Listing>> {
+) -> Result<Catalog> {
     let mut result = Vec::new();
     let mut seen = BTreeSet::new();
     let mut ids = BTreeSet::new();
+    let mut products_seen = BTreeSet::new();
+    let mut without_images = Vec::new();
     let mut after = None::<String>;
     loop {
         ensure!(ctrl.ready(), "Sync stopped");
@@ -497,9 +668,14 @@ fn pages(
         let products: Products =
             serde_json::from_value(reply["products"].take()).context("Malformed product page")?;
         for product in products.nodes {
+            ensure!(
+                products_seen.insert(product.id.clone()),
+                "Shopify repeated a product during pagination. Sync again for a consistent catalog."
+            );
             let mut media = product.media;
             let mut cursors = BTreeSet::new();
             let mut position = 0;
+            let mut first_photo = true;
             loop {
                 for node in media.nodes {
                     position += 1;
@@ -513,6 +689,8 @@ fn pages(
                         title: product.title.clone(),
                         handle: product.handle.clone(),
                         position,
+                        first_photo,
+                        uses: 1,
                         revision: node
                             .updated
                             .or_else(|| product.updated.clone())
@@ -522,6 +700,7 @@ fn pages(
                     if ids.insert(listing.key()) {
                         result.push(listing);
                     }
+                    first_photo = false;
                 }
                 let Some(cursor) = media.page.next(&mut cursors)? else {
                     break;
@@ -531,11 +710,36 @@ fn pages(
                 media = serde_json::from_value(next["product"]["media"].take())
                     .context("Incomplete product gallery")?;
             }
+            if first_photo {
+                without_images.push(MissingPhotos {
+                    product_id: product.id,
+                    title: product.title,
+                    handle: product.handle,
+                });
+            }
         }
         progress(result.len());
         after = products.page.next(&mut seen)?;
         if after.is_none() {
-            return Ok(result);
+            let mut uses = HashMap::new();
+            for row in &result {
+                *uses.entry(row.media_id.clone()).or_insert(0) += 1;
+            }
+            for row in &mut result {
+                row.uses = uses[&row.media_id];
+            }
+            ensure!(
+                products_seen.len() < 25_000,
+                "The catalog reached Shopify’s 25,000 product pagination limit. A complete comparison is unavailable."
+            );
+            return Ok(Catalog {
+                photos: result,
+                coverage: Coverage {
+                    products: products_seen.len(),
+                    unique_media: uses.len(),
+                    without_images,
+                },
+            });
         }
     }
 }
@@ -551,8 +755,28 @@ mod tests {
             domain("https://Test-Shop.myshopify.com/").unwrap(),
             "test-shop.myshopify.com"
         );
+        for text in [
+            "https://admin.shopify.com/store/Test-Shop",
+            "admin.shopify.com/store/test-shop/products/32?tab=test",
+            "https://admin.shopify.com/store/test-shop?tab=settings",
+        ] {
+            let store = Store::new(text, "test-only-token".into()).unwrap();
+            assert_eq!(store.domain(), "test-shop.myshopify.com");
+            assert_eq!(
+                store.endpoint(),
+                "https://test-shop.myshopify.com/admin/api/2026-10/graphql.json"
+            );
+        }
         for s in [
             "test.myshopify.com.example.org",
+            "admin.shopify.com/store/",
+            "http://admin.shopify.com/store/example",
+            "admin.shopify.com/store//bad",
+            "admin.shopify.com/store/../bad",
+            "admin.shopify.com/store/bad%2Fevil",
+            "admin.shopify.com/store/example@host.com",
+            "admin.shopify.com.evil.org/store/test-shop",
+            "admin.shopify.com:443/store/example",
             "a/b",
             "@",
             "-test",
@@ -579,7 +803,15 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(!CATALOG.contains("mutation") && !MORE.contains("mutation"));
+        assert!(admin_url("mock.shop", "gid://shopify/Product/1").is_none());
+        assert!(admin_url("test", "gid://shopify/Product/../settings").is_none());
+        assert_eq!(
+            admin_url("test", "gid://shopify/Product/42").unwrap(),
+            "https://test.myshopify.com/admin/products/42"
+        );
+        for q in [CATALOG, MORE, PUBLISHED, GALLERY] {
+            assert!(q.starts_with("query ") && !q.contains("mutation"));
+        }
     }
     #[test]
     fn paginates_products_and_galleries_without_losing_positions() {
@@ -604,6 +836,9 @@ mod tests {
             })
         },|_|{}).unwrap();
         assert_eq!(count, 3);
+        assert_eq!(items.coverage.products, 2);
+        assert_eq!(items.coverage.unique_media, 3);
+        let items = items.photos;
         assert_eq!(items.len(), 4);
         assert_eq!(items[1].position, 3);
         assert!(items[3].url.is_none());

@@ -1,17 +1,70 @@
 use super::{
-    App, Dialog, Filter, Page,
+    App, Dialog, Filter, GalleryScope, Page,
     thumbs::Thumbs,
     widgets::*,
-    work::{Kind, Photo, show_folder},
+    work::{Kind, Photo, history_title, show_folder},
 };
 use crate::{
     audit::Status,
-    model::Options,
     preset::{Preset, Size},
     review::{Entry, Mark},
 };
 use eframe::egui::{self, Frame, *};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
+
+#[derive(Default)]
+pub(super) struct Selection {
+    pub rows: BTreeSet<usize>,
+    pub confirmed: bool,
+    anchor: Option<usize>,
+}
+
+impl Selection {
+    // The order is the filtered gallery order. Shift must never reach a hidden row.
+    fn toggle(&mut self, index: usize, shift: bool, eligible: &[usize]) {
+        let Some(end) = eligible.iter().position(|&n| n == index) else {
+            return;
+        };
+        let start = if shift {
+            self.anchor
+                .and_then(|a| eligible.iter().position(|&i| i == a))
+                .unwrap_or(end)
+        } else {
+            end
+        };
+        let add = !self.rows.contains(&index);
+        for &i in &eligible[start.min(end)..=start.max(end)] {
+            if add {
+                self.rows.insert(i);
+            } else {
+                self.rows.remove(&i);
+            }
+        }
+        self.anchor = Some(index);
+        self.confirmed = false;
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::Selection;
+    #[test]
+    fn shift_selection_only_spans_matching_pending_rows() {
+        let mut group = Selection::default();
+        let eligible = [0, 2, 5, 7, 8, 11];
+        group.toggle(7, false, &eligible);
+        group.toggle(2, true, &eligible);
+        assert_eq!(group.rows, [2, 5, 7].into_iter().collect());
+        group.toggle(5, true, &eligible);
+        group.toggle(6, true, &eligible);
+        assert_eq!(group.rows, [7].into_iter().collect());
+        group.toggle(11, true, &[7, 8, 11]);
+        assert_eq!(group.rows, [7, 11].into_iter().collect());
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct State(pub &'static str, pub &'static str, pub Color32, pub Color32);
@@ -29,28 +82,16 @@ pub(super) fn review_status(r: &Entry) -> State {
     if r.item.error.is_some() {
         return State(WARNING, "Failed", RED, ROSE);
     }
+    if r.interrupted {
+        return State(WARNING, "Recheck", WARN, PEACH);
+    }
     match r.mark {
         Mark::Flagged => State(FLAG, "Flagged", RED, ROSE),
         Mark::Approved => State(GOOD, "Approved", GREEN, SEA),
+        Mark::Pending if r.mask_warning() => State(WARNING, "Check mask", WARN, PEACH),
         Mark::Pending if r.warning() => State(WARNING, "Check result", WARN, PEACH),
         Mark::Pending if r.edit.is_some() => State(EDIT, "Corrected", GREEN, SEA),
         Mark::Pending => State(EYE, "To review", BLUE, ICE),
-    }
-}
-pub(super) fn model_name(o: &Options) -> String {
-    if o.adapter.is_some() {
-        return "Local adapter".into();
-    }
-    match o.model.as_str() {
-        "birefnet" => "BiRefNet Lite".into(),
-        "alpha" => "Use transparency".into(),
-        "frame" => "Keep background".into(),
-        "modnet" => "MODNet".into(),
-        s => Path::new(s)
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into(),
     }
 }
 pub(super) fn size_text(p: &Preset) -> String {
@@ -71,10 +112,13 @@ pub(super) fn layout_text(p: &Preset) -> String {
 }
 
 fn page_title(ui: &mut Ui, title_text: &str, subtitle: &str) {
+    let text_width = (ui.available_width() - 425.).max(180.);
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 1.;
+        ui.set_max_width(text_width);
         ui.label(title(title_text, 28.));
-        ui.label(muted(subtitle));
+        ui.add(Label::new(muted(subtitle)).truncate())
+            .on_hover_text(subtitle);
     });
 }
 fn search(ui: &mut Ui, value: &mut String) {
@@ -98,7 +142,14 @@ impl App {
         let subtitle = self
             .store
             .as_ref()
-            .map(|s| format!("{}  ·  {} photos", s.domain(), self.photos.len()))
+            .map(|s| {
+                let updates = self.changes.as_ref().map_or(0, |c| c.count());
+                let mut label = format!("{}  ·  {} photos", s.domain(), self.photos.len());
+                if updates > 0 {
+                    label.push_str(&format!("  ·  {updates} new or changed"));
+                }
+                label
+            })
             .unwrap_or_else(|| {
                 if self.photos.is_empty() {
                     "Local files and Shopify listings".into()
@@ -125,7 +176,7 @@ impl App {
                             self.modal(Dialog::Connect);
                         }
                     }
-                    if !self.photos.is_empty() {
+                    if !self.photos.is_empty() || self.coverage.is_some() {
                         if tool(ui, EXPORT, "Export a JSON standards report").clicked()
                             && let Some(p) = rfd::FileDialog::new()
                                 .set_file_name("image-audit.json")
@@ -151,6 +202,9 @@ impl App {
         ui.add_space(6.);
         let mut counts = [0; 3];
         for p in &self.photos {
+            if !self.gallery_scope.includes(p) {
+                continue;
+            }
             counts[match p.audit.status {
                 Status::NeedsWork => 0,
                 Status::Meets => 1,
@@ -160,7 +214,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.;
             for (f, label, n) in [
-                (Filter::All, "All", self.photos.len()),
+                (Filter::All, "All", counts.iter().sum::<usize>()),
                 (Filter::Needs, "Needs processing", counts[0]),
                 (Filter::Meets, "Meets standard", counts[1]),
                 (Filter::Manual, "Check manually", counts[2]),
@@ -169,7 +223,31 @@ impl App {
                     self.filter = f;
                 }
             }
+            // In a wrapping row available_width() is the width of the *next*
+            // line. Reserve space for the entire group, including Clear.
+            if ui.available_size_before_wrap().x < if self.store.is_some() { 402. } else { 240. } {
+                ui.end_row();
+            }
             search(ui, &mut self.search);
+            if self.store.is_some() {
+                ComboBox::from_id_salt("shopify-gallery")
+                    .height(328.)
+                    .width(154.)
+                    .selected_text(self.gallery_scope.label())
+                    .show_ui(ui, |ui| {
+                        for scope in [
+                            GalleryScope::All,
+                            GalleryScope::First,
+                            GalleryScope::Additional,
+                            GalleryScope::Shared,
+                            GalleryScope::Exclusive,
+                            GalleryScope::Changed,
+                            GalleryScope::Unavailable,
+                        ] {
+                            ui.selectable_value(&mut self.gallery_scope, scope, scope.label());
+                        }
+                    });
+            }
         });
         let term = self.search.trim().to_lowercase();
         let visible: Vec<_> = self
@@ -182,11 +260,13 @@ impl App {
                     Filter::Meets => p.audit.status == Status::Meets,
                     Filter::Manual => p.audit.status == Status::Review,
                     _ => true,
-                }) && p.matches(&term)
+                }) && self.gallery_scope.includes(p)
+                    && p.matches(&term)
             })
             .map(|(i, _)| i)
             .collect();
         let selected = self.selected();
+        let compact_bar = ui.available_width() < 800.;
         let eligible = visible
             .iter()
             .filter(|&&i| self.photos[i].eligible())
@@ -205,7 +285,17 @@ impl App {
                         self.photos[i].selected = all && self.photos[i].eligible();
                     }
                 }
-                if flat(ui, WAND, "Select needs processing").clicked() {
+                if flat(
+                    ui,
+                    WAND,
+                    if compact_bar {
+                        "Select issues"
+                    } else {
+                        "Select needs processing"
+                    },
+                )
+                .clicked()
+                {
                     for row in &mut self.photos {
                         row.selected = false;
                     }
@@ -222,7 +312,12 @@ impl App {
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(!self.busy() && selected > 0, |ui| {
-                    if primary(ui, PLAY, &format!("Process selected  ({selected})")).clicked() {
+                    let label = if compact_bar {
+                        "Process"
+                    } else {
+                        "Process selected"
+                    };
+                    if primary(ui, PLAY, &format!("{label}  ({selected})")).clicked() {
                         self.modal(Dialog::Run);
                     }
                 });
@@ -230,11 +325,35 @@ impl App {
         });
         ui.add_space(2.);
         if visible.is_empty() {
-            empty(
-                ui,
-                "No images match this filter",
-                "Try a different search or status.",
-            );
+            let all = self.search.trim().is_empty() && self.filter == Filter::All;
+            match self.gallery_scope {
+                GalleryScope::Unavailable if all && self.last_sync.is_some() && !self.busy() => {
+                    empty(
+                        ui,
+                        "All photos were available",
+                        "The last sync could read every listing photo.",
+                    )
+                }
+                GalleryScope::Changed
+                    if all
+                        && self
+                            .changes
+                            .as_ref()
+                            .is_some_and(|c| c.has_baseline && c.unavailable == 0)
+                        && !self.busy() =>
+                {
+                    empty(
+                        ui,
+                        "No new or changed photos",
+                        "Manage store shows removed photos and the last completed sync.",
+                    )
+                }
+                _ => empty(
+                    ui,
+                    "No images match this filter",
+                    "Try a different search or status.",
+                ),
+            }
             return;
         }
         let mut action = None;
@@ -253,19 +372,31 @@ impl App {
                     )
                 })
                 .unwrap_or_else(|| "File unavailable".into());
-            let hint = if photo.audit.reasons.is_empty() {
+            let mut hint = if photo.audit.reasons.is_empty() {
                 "Matches the measurable image standards".into()
             } else {
                 photo.audit.reasons.join("\n")
             };
+            if let Some(listing) = &photo.listing {
+                hint = format!(
+                    "{}\nGallery position {} · Used by {} product(s)\n{}",
+                    listing.title, listing.position, listing.uses, hint
+                );
+            }
+            if let Some(change) = photo.change {
+                hint = format!("{}\n{hint}", change.label());
+            }
             let cell = Cell {
                 title: photo.title(),
-                subtitle: caption,
+                subtitle: photo
+                    .change
+                    .map_or(caption, |change| change.label().to_owned()),
                 photo: path,
                 status: audit_status(photo),
                 selected: photo.selected,
                 hint,
                 review: false,
+                selectable: photo.eligible(),
             };
             if let Some(a) = cell.show(ui, n, rect, &mut self.thumbs) {
                 action = Some((n, a));
@@ -299,9 +430,9 @@ impl App {
                             self.modal(Dialog::Standards);
                         }
                         ui.separator();
-                        let model = compact(&model_name(&self.options), 28);
+                        let model = compact(&self.model_label, if w < 800. { 20 } else { 28 });
                         if flat(ui, AI, &model)
-                            .on_hover_text("Set up local processing")
+                            .on_hover_text(&self.model_label)
                             .clicked()
                         {
                             self.modal(Dialog::Model);
@@ -342,6 +473,11 @@ impl App {
                     if self.busy() {
                         ui.label(title("Checking your images…", 25.));
                         ui.spinner();
+                    } else if self.store.is_some() && self.last_sync.is_none() {
+                        ui.label(title("Catalog sync incomplete", 25.));
+                        ui.label(muted(
+                            "Choose Manage store for details, or Sync now to try again.",
+                        ));
                     } else if self.store.is_some() {
                         ui.label(title("No listing images found", 25.));
                         ui.label(muted("Sync again when photos are available in your store."));
@@ -398,29 +534,25 @@ impl App {
                     Filter::Approved => r.mark == Mark::Approved,
                     Filter::Flagged => r.mark == Mark::Flagged,
                     Filter::Warnings => r.warning(),
+                    Filter::Mask => r.mask_warning(),
+                    Filter::Inferred => r.inferred(),
+                    Filter::Enlarged => r.geometry().is_some_and(|g| g.scale > 1.),
+                    Filter::Shared => r.item.input.listing_count() > 1,
+                    Filter::Edited => r.edit.is_some(),
                     Filter::Failed => r.item.error.is_some(),
                     _ => true,
-                }) && (query.is_empty()
-                    || r.item.input.label.to_lowercase().contains(&query)
-                    || r.item
-                        .input
-                        .listing
-                        .as_ref()
-                        .is_some_and(|s| s.to_lowercase().contains(&query))
-                    || r.item
-                        .input
-                        .other_listings
-                        .iter()
-                        .any(|s| s.to_lowercase().contains(&query)))
+                }) && r.item.input.matches(&query)
             })
             .map(|(i, _)| i)
             .collect()
     }
-    pub(super) fn mark(&mut self, n: usize, mark: Mark) {
-        if self.busy() {
-            return;
+    pub(super) fn mark(&mut self, n: usize, mark: Mark) -> bool {
+        if !self.can_review() {
+            return false;
         }
-        let Some(dir) = &self.folder else { return };
+        let Some(dir) = &self.folder else {
+            return false;
+        };
         let row = &mut self.rows[n];
         let updated = if row.mark == mark {
             Mark::Pending
@@ -429,8 +561,11 @@ impl App {
         };
         if let Err(e) = row.decide(dir, updated, row.edit.clone()) {
             self.error = Some(format!("{e:#}"));
+            false
         } else {
+            self.review_selection.rows.remove(&n);
             self.message = format!("{}   ·   {:?}", row.item.input.label, updated);
+            true
         }
     }
     pub(super) fn review(&mut self, ui: &mut Ui) {
@@ -442,6 +577,19 @@ impl App {
         let failed = self.rows.iter().filter(|r| r.item.error.is_some()).count();
         let flagged = self.rows.iter().filter(|r| r.mark == Mark::Flagged).count();
         let warnings = self.rows.iter().filter(|r| r.warning()).count();
+        let masks = self.rows.iter().filter(|r| r.mask_warning()).count();
+        let inferred = self.rows.iter().filter(|r| r.inferred()).count();
+        let enlarged = self
+            .rows
+            .iter()
+            .filter(|r| r.geometry().is_some_and(|g| g.scale > 1.))
+            .count();
+        let shared = self
+            .rows
+            .iter()
+            .filter(|r| r.item.input.listing_count() > 1)
+            .count();
+        let edited = self.rows.iter().filter(|r| r.edit.is_some()).count();
         let pending = self.rows.len() - approved - failed - flagged;
         let running = self.task.as_ref().is_some_and(|t| t.kind == Kind::Batch);
         let summary = if running {
@@ -484,6 +632,7 @@ impl App {
             });
         });
         ui.add_space(11.);
+        let ids = self.review_indices();
         if let Some(manifest) = &self.manifest {
             let stopped = self.rows.len() < manifest.inputs.len() || failed > 0;
             let model = compact(&manifest.model.name, 24);
@@ -495,27 +644,18 @@ impl App {
                     self.modal(Dialog::Resume);
                 }
                 if !self.busy()
-                    && self.rows.len() > failed
+                    && ids.iter().any(|&i| self.rows[i].item.error.is_none())
                     && flat(ui, STACK, "Reuse cutouts")
-                        .on_hover_text(
-                            "Start a new catalog from the latest full-resolution cutouts",
-                        )
+                        .on_hover_text("Make a new batch from the visible full-resolution cutouts")
                         .clicked()
                 {
-                    let paths = self
-                        .folder
-                        .as_ref()
-                        .map(|d| {
-                            self.rows
-                                .iter()
-                                .filter_map(|r| r.cutout(d))
-                                .collect::<Vec<_>>()
-                        })
-                        .unwrap_or_default();
-                    if !paths.is_empty() {
-                        self.options = Options::default();
-                        self.scan(paths, false, false);
-                    }
+                    self.modal(Dialog::Reuse);
+                }
+                if !self.busy() && !ids.is_empty() && flat(ui, SYNC, "Run again")
+                    .on_hover_text("Create a new batch from matching inputs using the current model and standards")
+                    .clicked()
+                {
+                    self.modal(Dialog::Reprocess);
                 }
             });
         }
@@ -544,45 +684,99 @@ impl App {
             return;
         }
         ui.add_space(4.);
+        let previous = (self.filter, self.search.clone());
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 5.;
             for (f, label, n) in [
                 (Filter::All, "All", self.rows.len()),
                 (Filter::Pending, "To review", pending),
                 (Filter::Warnings, "Warnings", warnings),
+                (Filter::Mask, "Check mask", masks),
+                (Filter::Inferred, "New masks", inferred),
+                (Filter::Enlarged, "Enlarged", enlarged),
+                (Filter::Shared, "Shared", shared),
+                (Filter::Edited, "Edited", edited),
                 (Filter::Flagged, "Flagged", flagged),
                 (Filter::Approved, "Approved", approved),
                 (Filter::Failed, "Failed", failed),
             ] {
-                if chip(ui, &format!("{label}  {n}"), self.filter == f).clicked() {
+                if matches!(f, Filter::Mask | Filter::Inferred | Filter::Enlarged | Filter::Shared | Filter::Edited | Filter::Failed)
+                    && n == 0 && self.filter != f {
+                    continue;
+                }
+                let response = chip(ui, &format!("{label}  {n}"), self.filter == f);
+                if response.clicked() {
                     self.filter = f;
                 }
+                if f == Filter::Inferred {
+                    response.on_hover_text("Photos cut out by a model or local adapter in this batch. Check these even if there was no warning.");
+                } else if f == Filter::Enlarged {
+                    response.on_hover_text("Every result enlarged beyond its native trimmed size, including small increases below the warning threshold.");
+                } else if f == Filter::Shared {
+                    response.on_hover_text("One processed photo used by multiple selected listings. Open it to see the products.");
+                }
+            }
+            if ui.available_size_before_wrap().x < 240. {
+                ui.end_row();
             }
             search(ui, &mut self.search);
         });
         ui.add_space(4.);
-        let ids = self.review_indices();
+        let ids = if previous.0 == self.filter && previous.1 == self.search {
+            ids
+        } else {
+            self.review_selection = Default::default();
+            self.review_indices()
+        };
+        let eligible: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|&n| {
+                let row = &self.rows[n];
+                row.mark == Mark::Pending && !row.interrupted && row.item.error.is_none()
+            })
+            .collect();
+        self.review_selection
+            .rows
+            .retain(|i| eligible.binary_search(i).is_ok());
+        if !self.review_selection.rows.is_empty() {
+            let count = self.review_selection.rows.len();
+            ui.add_enabled_ui(!self.busy(), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(title(format!("{count} selected"), 15.));
+                    if count < eligible.len() && flat(ui, CHECK, &format!("Select all pending ({})",eligible.len()))
+                        .on_hover_text("All pending results matching this filter, including those below the fold. Interrupted reviews are excluded.")
+                        .clicked() {
+                        self.review_selection.rows = eligible.iter().copied().collect();
+                    }
+                    if flat(ui, X, "Clear").clicked() {
+                        self.review_selection = Default::default();
+                    }
+                    if button(ui, FLAG, "Flag selected").clicked() {
+                        self.modal(Dialog::Group(Mark::Flagged));
+                    }
+                    if primary(ui, CHECK, "Approve selected").clicked() {
+                        self.modal(Dialog::Group(Mark::Approved));
+                    }
+                });
+            });
+            ui.add_space(3.);
+        }
         if ids.is_empty() {
             empty(ui, "No matching results", "Try another filter.");
             return;
         }
         let Some(folder) = &self.folder else { return };
         let mut action = None;
+        let can_review = self.can_review();
         grid(ui, ("review", self.filter), &ids, |ui, n, rect| {
             let row = &self.rows[n];
             let path = row.export(folder);
             let subtitle = row
                 .geometry()
-                .map(|g| {
-                    let mut text =
-                        format!("{} × {}  ·  {:.2}×", g.trimmed[0], g.trimmed[1], g.scale);
-                    if row.edit.is_some() {
-                        text.push_str("  ·  Edited")
-                    }
-                    text
-                })
+                .map(|g| format!("{} × {}  ·  {:.2}×", g.trimmed[0], g.trimmed[1], g.scale))
                 .unwrap_or_else(|| "View error".into());
-            let hint = row.item.error.clone().unwrap_or_else(|| {
+            let mut hint = row.item.error.clone().unwrap_or_else(|| {
                 let warnings = row
                     .geometry()
                     .map(|g| g.warnings.join("\n"))
@@ -593,25 +787,48 @@ impl App {
                     warnings
                 }
             });
+            if row.interrupted {
+                hint =
+                    format!("An interrupted review was recovered. Check this photo again.\n{hint}");
+            }
+            if let Some(source) = row.item.mask_source {
+                hint = format!("{}\n{hint}", source.label());
+            }
+            let links = row.item.input.listing_count();
+            if links > 1 {
+                hint = format!("Shared by {links} selected listings\n{hint}");
+            }
+            if row.edit.is_some() {
+                hint = format!("Edited mask\n{hint}");
+            }
             let cell = Cell {
                 title: row.item.input.label.clone(),
                 subtitle,
                 photo: path.as_deref(),
                 status: review_status(row),
-                selected: false,
+                selected: self.review_selection.rows.contains(&n),
                 hint,
                 review: true,
+                selectable: eligible.binary_search(&n).is_ok() && can_review,
             };
             if let Some(a) = cell.show(ui, n, rect, &mut self.thumbs) {
                 action = Some((n, a));
             }
         });
         if let Some((n, a)) = action
-            && !self.busy()
+            && self.can_review()
         {
             match a {
-                Click::Flag => self.mark(n, Mark::Flagged),
-                Click::Approve => self.mark(n, Mark::Approved),
+                Click::Select => {
+                    self.review_selection
+                        .toggle(n, ui.input(|i| i.modifiers.shift), &eligible);
+                }
+                Click::Flag => {
+                    self.mark(n, Mark::Flagged);
+                }
+                Click::Approve => {
+                    self.mark(n, Mark::Approved);
+                }
                 _ => {
                     self.detail = Some(n);
                     self.zoom = 1.;
@@ -651,21 +868,26 @@ impl App {
         ScrollArea::vertical().show(ui, |ui| {
             for (n, path) in self.prefs.recent.clone().iter().enumerate() {
                 let width = ui.available_width() - 34.;
+                let info = self.prefs.batches.get(path).cloned().unwrap_or_default();
+                let label = if info.label.is_empty() {
+                    history_title(path)
+                } else {
+                    info.label
+                };
                 card().show(ui, |ui| {
                     ui.set_min_width(width);
                     ui.horizontal(|ui| {
                         ui.label(glyph(LOCAL, 29., GREEN));
                         ui.allocate_ui_with_layout(
-                            vec2((width - 275.).max(135.), 50.),
+                            vec2((width - 313.).max(135.), 63.),
                             Layout::top_down(Align::Min),
                             |ui| {
-                                ui.add(
-                                    Label::new(title(
-                                        path.file_name().unwrap_or_default().to_string_lossy(),
-                                        16.,
-                                    ))
-                                    .truncate(),
-                                );
+                                ui.add(Label::new(title(&label, 16.)).truncate())
+                                    .on_hover_text(&label);
+                                if !info.description.is_empty() {
+                                    ui.add(Label::new(muted(&info.description)).truncate())
+                                        .on_hover_text(&info.description);
+                                }
                                 ui.add(Label::new(muted(path.display().to_string())).truncate())
                                     .on_hover_text(path.display().to_string());
                             },
@@ -680,6 +902,9 @@ impl App {
                                 {
                                     self.error = Some(e.to_string());
                                 }
+                                if tool(ui, EDIT, "Name this batch").clicked() {
+                                    self.modal(Dialog::Label(path.clone()));
+                                }
                                 if button(ui, EYE, "Review").clicked() {
                                     open = Some(path.clone());
                                 }
@@ -690,7 +915,8 @@ impl App {
             }
         });
         if let Some(i) = remove {
-            self.prefs.recent.remove(i);
+            let path = self.prefs.recent.remove(i);
+            self.prefs.batches.remove(&path);
             self.save_prefs();
         }
         if let Some(dir) = open {
@@ -751,6 +977,7 @@ struct Cell<'a> {
     selected: bool,
     hint: String,
     review: bool,
+    selectable: bool,
 }
 impl Cell<'_> {
     fn show(&self, ui: &mut Ui, n: usize, r: Rect, thumbs: &mut Thumbs) -> Option<Click> {
@@ -763,12 +990,11 @@ impl Cell<'_> {
         p.rect_filled(r, 13, WHITE);
         let zone = Rect::from_min_max(r.min + vec2(7., 7.), r.max - vec2(7., 65.));
         p.rect_filled(zone, 9, Color32::from_rgb(240, 243, 242));
-        if let Some(path) = self.photo
-            && let Some(tex) = thumbs.get(path, false)
-        {
+        let preview = self.photo.and_then(|path| thumbs.get(path, false));
+        if let Some(tex) = &preview {
             let mut product = zone.shrink(4.);
             product.min.y += 24.;
-            paint_texture(p, &tex, fit(product, tex.size_vec2()));
+            paint_texture(p, tex, fit(product, tex.size_vec2()));
         } else {
             let failed = self.photo.is_none_or(|file| thumbs.failed(file, false));
             p.text(
@@ -788,7 +1014,8 @@ impl Cell<'_> {
         };
         p.rect_stroke(r, 13, outline, StrokeKind::Inside);
         let b = Rect::from_min_size(r.min + vec2(14., 14.), Vec2::splat(22.));
-        if !self.review {
+        let mut pressed = None;
+        if self.selectable && (!self.review || preview.is_some()) {
             p.rect_filled(b, 6, if selected { GREEN } else { WHITE });
             if selected {
                 p.text(
@@ -806,6 +1033,14 @@ impl Cell<'_> {
                     StrokeKind::Inside,
                 );
             }
+            if self.review
+                && ui
+                    .interact(b.expand(4.), id.with("choose"), Sense::click())
+                    .on_hover_text("Select for group review · Shift-click to select a range")
+                    .clicked()
+            {
+                pressed = Some(Click::Select);
+            }
         }
         let label = combined(icon, label, 12., fg);
         let text = p.layout_job(label);
@@ -815,7 +1050,7 @@ impl Cell<'_> {
         );
         p.rect_filled(badge, 7, bg);
         p.galley(badge.min + vec2(7., 4.), text, fg);
-        let controls = if self.review && self.photo.is_some() {
+        let controls = if self.review && (preview.is_some() || icon == GOOD) {
             2
         } else {
             1
@@ -841,7 +1076,6 @@ impl Cell<'_> {
             FontId::proportional(12.5),
             MUTED,
         );
-        let mut pressed = None;
         for index in 0..controls {
             let center = pos2(r.right() - 28. - index as f32 * 32., r.bottom() - 32.);
             let area = Rect::from_center_size(center, Vec2::splat(29.));

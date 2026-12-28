@@ -9,6 +9,34 @@ use std::{
 };
 
 type Key = (PathBuf, u32);
+
+/// Transparent source pixels can contain the old background, especially in
+/// native cutouts. Blend colors by coverage before making a smaller preview.
+fn preview(source: image::DynamicImage, size: u32) -> egui::ColorImage {
+    if source.width().max(source.height()) <= size {
+        return widgets::rgba(&source.into_rgba8());
+    }
+    if !source.color().has_alpha() {
+        return widgets::rgba(&source.thumbnail(size, size).into_rgba8());
+    }
+    let mut photo = source.into_rgba8();
+    for p in photo.pixels_mut() {
+        let a = u16::from(p[3]);
+        if a < 255 {
+            for c in &mut p.0[..3] {
+                *c = ((u16::from(*c) * a + 127) / 255) as u8;
+            }
+        }
+    }
+    let thumb = image::DynamicImage::ImageRgba8(photo)
+        .thumbnail(size, size)
+        .into_rgba8();
+    egui::ColorImage::from_rgba_premultiplied(
+        [thumb.width() as usize, thumb.height() as usize],
+        &thumb,
+    )
+}
+
 struct Cached {
     texture: Option<TextureHandle>,
     used: u64,
@@ -28,14 +56,9 @@ impl Thumbs {
         let ctx = ctx.clone();
         thread::spawn(move || {
             for (path, size) in req {
-                let im = crate::imaging::read_image(&path).ok().map(|source| {
-                    let thumb = if source.width().max(source.height()) > size {
-                        source.thumbnail(size, size).into_rgba8()
-                    } else {
-                        source.into_rgba8()
-                    };
-                    widgets::rgba(&thumb)
-                });
+                let im = crate::imaging::read_image(&path)
+                    .ok()
+                    .map(|source| preview(source, size));
                 if tx.send(((path, size), im)).is_err() {
                     break;
                 }
@@ -92,5 +115,23 @@ impl Thumbs {
         self.cache
             .get(&(path.to_owned(), if large { 1800 } else { 384 }))
             .is_some_and(|c| c.texture.is_none())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn transparent_pixels_do_not_tint_the_preview() {
+        let im = image::RgbaImage::from_fn(4, 4, |x, _| {
+            if x < 2 {
+                image::Rgba([0, 215, 0, 255])
+            } else {
+                image::Rgba([255, 0, 255, 0])
+            }
+        });
+        let thumb = super::preview(im.into(), 1);
+        let [r, g, b, a] = thumb.pixels[0].to_array();
+        assert_eq!((r, b), (0, 0));
+        assert!((127..=128).contains(&a) && (107..=108).contains(&g));
     }
 }
