@@ -158,19 +158,11 @@ def smoke(binary, ort, gui):
         print("ONNX profile:", profile, flush=True)
         if profile["bounds"] != [5, 0, 8, 6] or profile["requested_provider"] != "CPUExecutionProvider":
             raise RuntimeError(f"Unexpected runtime assignment: {profile}")
-        if platform.system() == "Darwin" and not profile["providers"]:
-            # Some Apple builds omit per-node profiling data. In that case
-            # require correct inference AND explicit failure of the diagnostic.
-            if diagnostic.returncode != 1 or b"No compute kernels" not in diagnostic.stderr:
-                raise RuntimeError("Unverified placement must fail explicitly")
-            if profile["requested_provider_observed"]:
-                raise RuntimeError("Missing events cannot prove a provider assignment")
-            print("::warning::This macOS runtime did not report compute events for Gather.")
-        else:
-            diagnostic.check_returncode()
-            if (not profile["requested_provider_observed"]
-                    or profile["providers"]["CPUExecutionProvider"]["kernel_events"] < 1):
-                raise RuntimeError(f"Missing CPU compute event: {profile}")
+        diagnostic.check_returncode()
+        if (not profile["requested_provider_observed"]
+                or set(profile["providers"]) != {"CPUExecutionProvider"}
+                or profile["providers"]["CPUExecutionProvider"]["kernel_events"] < 1):
+            raise RuntimeError(f"Expected CPU-only inference: {profile}")
         if (scratch / ".ses").exists() or list(scratch.glob("luxor-profile-*")):
             raise RuntimeError("Unexpected telemetry session or retained profiling trace")
         if gui:

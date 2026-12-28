@@ -240,11 +240,7 @@ fn main() -> Result<()> {
                 &mut |msg| eprintln!("{msg}"),
             )?;
             println!("{}", serde_json::to_string_pretty(&result)?);
-            ensure!(
-                result.requested_provider_observed,
-                "No compute kernels were reported for {}. Check the runtime and model for CPU fallback.",
-                result.requested_provider
-            );
+            result.verify_device()?;
         }
         Some(Action::Preset { settings, output }) => {
             let preset = settings.resolve()?;

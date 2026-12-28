@@ -24,6 +24,23 @@ pub struct Profile {
     pub bounds: [u32; 4],
 }
 
+impl Profile {
+    /// Accelerators may delegate unsupported operations to CPU. A CPU request
+    /// should never opt the user into a different provider.
+    pub fn verify_device(&self) -> Result<()> {
+        ensure!(
+            self.requested_provider_observed,
+            "No compute kernels were reported for {}. Check the runtime, model and device.",
+            self.requested_provider
+        );
+        ensure!(
+            self.requested_provider != "CPUExecutionProvider" || self.providers.len() == 1,
+            "CPU was selected, but another provider also executed part of the model."
+        );
+        Ok(())
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Arguments {
@@ -149,5 +166,21 @@ mod tests {
         let p = summarize(mixed, Device::Vitis, 1., [0; 4]);
         assert!(p.requested_provider_observed);
         assert_eq!(p.providers.len(), 2);
+        p.verify_device().unwrap();
+    }
+
+    #[test]
+    fn cpu_diagnostics_reject_missing_or_unrequested_compute() {
+        let events = r#"[
+            {"cat":"Node","name":"Gather_kernel_time","args":{"provider":"CoreMLExecutionProvider","op_name":"Gather"}},
+            {"cat":"Node","name":"Add_kernel_time","args":{"provider":"CPUExecutionProvider","op_name":"Add"}}
+        ]"#;
+        let check = |events| summarize(events, Device::Cpu, 1., [0; 4]).verify_device();
+        assert!(check(Vec::new()).is_err());
+        assert!(check(serde_json::from_str(events).unwrap()).is_err());
+        let mut only_coreml: Vec<Event> = serde_json::from_str(events).unwrap();
+        let cpu = only_coreml.pop().unwrap();
+        assert!(check(only_coreml).is_err());
+        check(vec![cpu]).unwrap();
     }
 }

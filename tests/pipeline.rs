@@ -922,12 +922,10 @@ fn native_onnx() {
     assert_eq!(opts.display_name(), "red");
     let report = product_images::model::profile(&opts, input.clone(), &mut |_| {}).unwrap();
     assert_eq!(report.bounds, [5, 0, 8, 6]);
-    if cfg!(target_os = "macos") && report.providers.is_empty() {
-        assert!(!report.requested_provider_observed);
-    } else {
-        assert!(report.requested_provider_observed);
-        assert!(report.providers["CPUExecutionProvider"].kernel_events > 0);
-    }
+    report.verify_device().unwrap();
+    assert_eq!(report.requested_provider, "CPUExecutionProvider");
+    assert_eq!(report.providers.len(), 1);
+    assert!(report.providers["CPUExecutionProvider"].kernel_events > 0);
     let (_temp, mut job) = setup();
     job.options = Options {
         keep_alpha: true,

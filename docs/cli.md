@@ -33,7 +33,7 @@ product-images profile --model birefnet-512 --device cpu ./photos/bottle.jpg
 
 Use one opaque photo with a clear subject. This command runs one cutout and prints JSON without saving the photo. It reports the requested provider, observed ONNX compute events by provider, summed kernel durations and cutout time. The clock excludes model loading. Bounds are `[left, top, right, bottom]` in oriented source pixels, excluding right and bottom.
 
-The command fails if the runtime reports no compute events for the requested provider. Some macOS runtimes may omit these events even after successful inference. A mixed report means some operations ran elsewhere. A fused node can represent many layers; event counts and durations cannot establish the fraction of work offloaded or the speedup. Confirm performance with vendor tools and representative batches.
+CPU is the default, including on Apple silicon. Choose `--device coreml` to try Core ML on a compatible Mac. The command fails if the runtime reports no compute events for the requested provider, or if a CPU request also uses an accelerator. Accelerators can delegate some operations to CPU. A fused node can represent many layers, so confirm speedups with vendor tools and representative batches.
 
 ## Build from source
 

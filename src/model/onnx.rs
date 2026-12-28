@@ -7,7 +7,7 @@ use image::{
 use ort::{
     environment::Environment,
     ep,
-    session::Session,
+    session::{Session, builder::AutoDevicePolicy},
     value::{Tensor, TensorElementType},
 };
 use std::{
@@ -121,15 +121,23 @@ impl Network {
                 .map_err(|e| anyhow::anyhow!("Enabling ONNX profiling: {e}"))?;
         }
         let provider = match opt.device {
-            // Large segmentation networks can have multi-gigabyte temporary
-            // tensors. Return these after each pass instead of growing a pool.
-            Device::Cpu if path.metadata()?.len() >= 100 * 1024 * 1024 => {
+            Device::Cpu => {
+                // ort defaults to MaxEfficiency, which can select Core ML even
+                // when the CPU allocator has been configured explicitly.
                 builder = builder
-                    .with_memory_pattern(false)
-                    .map_err(|e| anyhow::anyhow!("Configuring memory reuse: {e}"))?;
-                Some(ep::CPU::default().with_arena_allocator(false).build())
+                    .with_auto_device(AutoDevicePolicy::PreferCPU)
+                    .map_err(|e| anyhow::anyhow!("Selecting CPU inference: {e}"))?;
+                if path.metadata()?.len() >= 100 * 1024 * 1024 {
+                    // Return large temporary tensors after each pass instead
+                    // of retaining a multi-gigabyte pool between photos.
+                    builder = builder
+                        .with_memory_pattern(false)
+                        .map_err(|e| anyhow::anyhow!("Configuring memory reuse: {e}"))?;
+                    Some(ep::CPU::default().with_arena_allocator(false).build())
+                } else {
+                    None
+                }
             }
-            Device::Cpu => None,
             Device::Cuda => Some(ep::CUDA::default().build()),
             Device::Coreml => {
                 ensure!(cfg!(target_os = "macos"), "Core ML requires macOS");
