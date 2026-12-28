@@ -1,0 +1,17 @@
+/target/
+/dist/
+/.idea/
+/.vscode/
+*.onnx
+*.onnx.data
+*.pt
+*.pth
+*.safetensors
+*.env
+.env.*
+*.dll
+*.so*
+*.dylib
+.DS_Store
+__pycache__/
+*.pyc

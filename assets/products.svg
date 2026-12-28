@@ -1,0 +1,121 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="600" height="680" viewBox="0 0 600 680">
+  <defs>
+    <linearGradient id="amber">
+      <stop stop-color="#3b160f"/><stop offset=".04" stop-color="#652507"/><stop offset=".1" stop-color="#d18544"/>
+      <stop offset=".15" stop-color="#763114"/><stop offset=".23" stop-color="#a74312"/><stop offset=".56" stop-color="#7c2f0c"/>
+      <stop offset=".74" stop-color="#622004"/><stop offset=".93" stop-color="#361406"/><stop offset=".99" stop-color="#913c1b"/><stop offset="1" stop-color="#42190c"/>
+    </linearGradient>
+    <linearGradient id="ceramic">
+      <stop stop-color="#be9687"/><stop offset=".05" stop-color="#efbeb0"/><stop offset=".22" stop-color="#ffdece"/>
+      <stop offset=".6" stop-color="#f5c5b1"/><stop offset=".87" stop-color="#d99b8b"/><stop offset=".98" stop-color="#bb7e6e"/><stop offset="1" stop-color="#d4978b"/>
+    </linearGradient>
+    <linearGradient id="ivory">
+      <stop stop-color="#baaea0"/><stop offset=".05" stop-color="#ebded0"/><stop offset=".22" stop-color="#fffcf1"/>
+      <stop offset=".52" stop-color="#f7f1df"/><stop offset=".83" stop-color="#e9dfcb"/><stop offset=".98" stop-color="#c6b59e"/><stop offset="1" stop-color="#efe6d2"/>
+    </linearGradient>
+    <linearGradient id="sage">
+      <stop stop-color="#33685e"/><stop offset=".06" stop-color="#69a093"/><stop offset=".24" stop-color="#9ec4ae"/>
+      <stop offset=".46" stop-color="#88b59d"/><stop offset=".8" stop-color="#59937f"/><stop offset=".96" stop-color="#386d63"/><stop offset="1" stop-color="#649a86"/>
+    </linearGradient>
+    <linearGradient id="gold">
+      <stop stop-color="#906532"/><stop offset=".04" stop-color="#cb8b43"/><stop offset=".1" stop-color="#fff8bf"/>
+      <stop offset=".24" stop-color="#f7dd93"/><stop offset=".37" stop-color="#bc8636"/><stop offset=".58" stop-color="#e8b965"/>
+      <stop offset=".74" stop-color="#946026"/><stop offset=".87" stop-color="#774519"/><stop offset=".94" stop-color="#eab355"/><stop offset="1" stop-color="#8d692f"/>
+    </linearGradient>
+    <linearGradient id="onyx">
+      <stop stop-color="#151815"/><stop offset=".12" stop-color="#373634"/><stop offset=".21" stop-color="#464542"/>
+      <stop offset=".39" stop-color="#292826"/><stop offset=".74" stop-color="#161713"/><stop offset=".94" stop-color="#090b0b"/><stop offset="1" stop-color="#252326"/>
+    </linearGradient>
+    <linearGradient id="glass">
+      <stop stop-color="#838988"/><stop offset=".025" stop-color="#fefbf0"/><stop offset=".06" stop-color="#e2dbd1"/>
+      <stop offset=".16" stop-color="#fffdf6"/><stop offset=".44" stop-color="#ffeed0"/><stop offset=".88" stop-color="#ecd7c4"/>
+      <stop offset=".95" stop-color="#b2a496"/><stop offset=".98" stop-color="#fff"/><stop offset="1" stop-color="#9e9588"/>
+    </linearGradient>
+    <linearGradient id="juice" x2="0" y2="1">
+      <stop stop-color="#c27b38"/><stop offset=".02" stop-color="#f0b366"/><stop offset=".17" stop-color="#f9c77d"/>
+      <stop offset=".83" stop-color="#e49942"/><stop offset=".95" stop-color="#bd6326"/><stop offset="1" stop-color="#f9c379"/>
+    </linearGradient>
+    <linearGradient id="shadow" x2="0" y2="1">
+      <stop stop-color="#301907" stop-opacity=".35"/><stop offset=".18" stop-color="#482510" stop-opacity="0"/>
+      <stop offset=".75" stop-color="#321000" stop-opacity="0"/><stop offset="1" stop-color="#210e03" stop-opacity=".3"/>
+    </linearGradient>
+    <pattern id="ridges" width="4" height="6" patternUnits="userSpaceOnUse"><path stroke="#fff" opacity=".12" d="M1 0V6"/><path stroke="#111" opacity=".24" d="M3 0V6"/></pattern>
+    <g id="serum">
+      <path fill="url(#onyx)" d="M263 183 269 84Q270 50 300 50T331 84L337 183Z"/>
+      <path fill="url(#amber)" d="M242 190H358V239C358 254 425 251 425 299V586Q425 622 399 624H201Q175 622 175 586V299C175 251 242 254 242 239Z"/>
+      <path d="M197 305Q194 274 255 257M197 321V542" fill="none" stroke="#fae1bf" stroke-width="10" opacity=".34" stroke-linecap="round"/>
+      <rect x="226" y="165" width="148" height="75" rx="7" fill="url(#onyx)"/>
+      <rect x="226" y="167" width="148" height="66" rx="6" fill="url(#ridges)"/>
+      <rect x="226" y="228" width="148" height="10" fill="url(#gold)"/>
+      <rect x="175" y="343" width="250" height="215" fill="url(#ivory)"/>
+      <path d="M180 601Q180 615 203 616H398Q418 613 419 599" stroke="#2d100a" fill="none" stroke-width="8" opacity=".8"/>
+      <g fill="#2a221f" text-anchor="middle">
+        <text x="300" y="412" font-family="serif" font-size="46">Sola</text>
+        <path stroke="#a18964" d="M276 436H324"/>
+        <text x="300" y="472" font-size="15" letter-spacing="3">FACE OIL</text>
+        <text x="300" y="531" font-size="12" letter-spacing="2">30 ML</text>
+      </g>
+    </g>
+    <g id="cream">
+      <rect x="82" y="278" width="436" height="264" rx="45" fill="url(#ceramic)"/>
+      <rect x="82" y="305" width="436" height="237" rx="39" fill="url(#shadow)" opacity=".55"/>
+      <rect x="78" y="163" width="444" height="148" rx="14" fill="url(#ivory)"/>
+      <path d="M90 309H510" stroke="#9d6959" stroke-width="6" opacity=".48"/>
+      <path d="M123 191V289" stroke="#fff" opacity=".31" stroke-width="9"/>
+      <g fill="#48221e" text-anchor="middle">
+        <text x="300" y="406" font-size="60" font-family="serif">Sola</text>
+        <text x="300" y="451" font-size="16" letter-spacing="5">ROSE BALM</text>
+        <text x="300" y="506" font-size="14" letter-spacing="3">60 ML</text>
+      </g>
+    </g>
+    <g id="lotion">
+      <rect x="267" y="68" width="66" height="72" rx="6" fill="url(#onyx)"/>
+      <path fill="#202321" d="M266 39H410Q448 39 458 65L451 77Q439 68 412 68H266Q256 68 256 53Q256 39 266 39"/>
+      <rect x="237" y="111" width="126" height="68" rx="6" fill="url(#onyx)"/>
+      <rect x="237" y="114" width="126" height="59" rx="4" fill="url(#ridges)"/>
+      <rect x="236" y="175" width="128" height="7" fill="url(#gold)"/>
+      <path d="M248 181H352V195Q425 204 425 263V599Q425 642 390 642H210Q175 642 175 599V263Q175 204 248 195Z" fill="url(#sage)"/>
+      <path stroke="#e6fff9" stroke-width="10" stroke-linecap="round" fill="none" opacity=".16" d="M209 507V271Q209 225 256 214"/>
+      <path d="M183 610Q188 637 213 637H387Q412 637 417 610" stroke="#183e35" fill="none" opacity=".29" stroke-width="8"/>
+      <g fill="#102f2b" text-anchor="middle">
+        <text x="300" y="365" font-size="55" font-family="serif">Sola</text>
+        <path stroke="#2c645d" d="M265 390H335"/>
+        <text x="300" y="434" font-size="15" letter-spacing="4">HAND WASH</text>
+        <text x="300" y="575" font-size="13" letter-spacing="3">250 ML</text>
+      </g>
+    </g>
+    <g id="perfume">
+      <rect x="245" y="171" width="110" height="89" rx="4" fill="url(#gold)"/>
+      <path fill="url(#onyx)" d="M201 79Q300 71 399 79L378 194H222Z"/>
+      <path fill="url(#gold)" d="M221 185H379L378 195H222Z"/>
+      <rect x="96" y="230" width="408" height="380" rx="45" fill="url(#glass)" stroke="#ae9c83" stroke-width="2"/>
+      <rect x="117" y="253" width="366" height="301" rx="29" fill="url(#juice)"/>
+      <path d="M134 252Q119 253 117 282V531Q119 553 149 556H451Q480 553 483 530V281Q476 255 461 254" stroke="#aa5923" stroke-width="9" opacity=".4" fill="none"/>
+      <path fill="none" stroke-width="7" stroke="#fff" opacity=".73" d="M113 498V281Q113 244 156 244H449M125 583H459"/>
+      <path fill="#f2dfbf" opacity=".77" d="M116 576Q300 550 484 576L451 593H150Z"/>
+      <rect x="166" y="315" width="268" height="173" fill="#fff9ec" stroke="#b87829" stroke-width="3"/>
+      <g fill="#34251c" text-anchor="middle">
+        <text x="300" y="381" font-family="serif" font-size="45">Oriel</text>
+        <text x="300" y="425" font-size="15" letter-spacing="4">AMBER</text>
+        <text x="300" y="461" font-size="11" letter-spacing="2">EAU DE PARFUM</text>
+      </g>
+    </g>
+    <g id="box">
+      <path fill="#43566b" d="M360 112 421 90V564L360 601Z"/>
+      <path fill="#c2cddd" d="M106 112 168 90H421L360 112Z"/>
+      <path fill="#7c94b1" d="M106 112H360V601H106Z"/>
+      <path stroke="#f4db9c" stroke-width="3" fill="none" d="M126 133H340V579H126Z"/>
+      <g fill="#fff3d9" text-anchor="middle">
+        <text x="233" y="250" font-family="serif" font-size="54">Oriel</text>
+        <text x="233" y="297" font-size="14" letter-spacing="4">DUSK</text>
+        <text x="233" y="544" font-size="11" letter-spacing="3">PARFUM</text>
+      </g>
+      <use href="#perfume" transform="translate(200 214) scale(.65)"/>
+    </g>
+    <g id="set">
+      <use href="#lotion" transform="translate(-60 0) scale(.87)"/>
+      <use href="#serum" transform="translate(187 69) scale(.8)"/>
+      <use href="#cream" transform="translate(71 295) scale(.59)"/>
+    </g>
+  </defs>
+</svg>

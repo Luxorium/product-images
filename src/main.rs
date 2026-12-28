@@ -1,0 +1,271 @@
+use anyhow::{Context, Result, ensure};
+use clap::{Args, Parser, Subcommand};
+use product_images::{
+    audit::Inspection,
+    batch::{self, Controls, Input, Job, Progress},
+    hub,
+    model::{Device, Options},
+    preset::{Anchor, Format, Preset, Size, Upscale, parse_color, parse_dimensions},
+};
+use std::{io::Write, path::PathBuf};
+
+#[cfg(feature = "desktop")]
+use product_images::ui;
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Luxor Product Images · local AI cutouts and batch normalization"
+)]
+struct Cli {
+    #[command(subcommand)]
+    action: Option<Action>,
+}
+
+#[derive(Subcommand)]
+enum Action {
+    /// Launch the desktop with optional initial files, folders or a model.
+    #[cfg(feature = "desktop")]
+    Gui {
+        #[arg(long)]
+        model: Option<String>,
+        /// Check that the desktop can render a few frames and exit.
+        #[arg(long)]
+        smoke_test: bool,
+        paths: Vec<PathBuf>,
+    },
+    /// Check dimensions, alignment, visible bounds, format and transparency.
+    Audit {
+        #[command(flatten)]
+        settings: Settings,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Write native cutouts, normalized images and a report into a new directory.
+    Run {
+        #[command(flatten)]
+        settings: Settings,
+        #[command(flatten)]
+        inference: Inference,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Recheck source, model, settings and output hashes, then continue.
+        #[arg(long)]
+        resume: bool,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    /// Save a reusable JSON layout.
+    Preset {
+        #[command(flatten)]
+        settings: Settings,
+        output: PathBuf,
+    },
+    /// Cache a public Hugging Face ONNX file for offline use.
+    Fetch {
+        source: String,
+        #[arg(long)]
+        sha256: Option<String>,
+    },
+}
+
+#[derive(Args, Default)]
+struct Inference {
+    /// alpha, frame, birefnet, modnet, local .onnx/model.json or hf://owner/model@revision/path.onnx
+    #[arg(long, short, default_value = "alpha", conflicts_with = "adapter")]
+    model: String,
+    /// Explicitly trusted executable: program input.png mask.png
+    #[arg(long)]
+    adapter: Option<PathBuf>,
+    /// Optional pinned checksum of the ONNX file.
+    #[arg(long)]
+    sha256: Option<String>,
+    #[arg(long, value_enum, default_value = "cpu")]
+    device: Device,
+    #[arg(long, default_value = "4")]
+    threads: usize,
+    /// Skip the model for files with fully transparent pixels.
+    #[arg(long)]
+    keep_alpha: bool,
+}
+
+#[derive(Args, Default)]
+struct Settings {
+    /// Base JSON layout; flags override the file.
+    #[arg(long)]
+    preset: Option<PathBuf>,
+    /// Canvas in pixels, e.g. 2000x2000.
+    #[arg(long,value_parser=parse_dimensions)]
+    canvas: Option<[u32; 2]>,
+    /// Subject longest side, in pixels. Default 1700.
+    #[arg(long,conflicts_with_all=["fit","fill"])]
+    subject: Option<u32>,
+    /// Percentage of the available canvas to fill.
+    #[arg(long, conflicts_with = "fit")]
+    fill: Option<u32>,
+    /// Proportionally fit the subject into WIDTHxHEIGHT.
+    #[arg(long,value_parser=parse_dimensions)]
+    fit: Option<[u32; 2]>,
+    #[arg(long)]
+    margin: Option<u32>,
+    #[arg(long)]
+    horizontal: Option<Anchor>,
+    #[arg(long)]
+    vertical: Option<Anchor>,
+    /// transparent or RRGGBB
+    #[arg(long)]
+    background: Option<String>,
+    #[arg(long)]
+    format: Option<Format>,
+    #[arg(long)]
+    quality: Option<u8>,
+    #[arg(long)]
+    upscale: Option<Upscale>,
+    /// Enlargement warning / hold threshold, in percent.
+    #[arg(long)]
+    limit: Option<u32>,
+}
+
+impl Settings {
+    fn resolve(self) -> Result<Preset> {
+        let mut p = self
+            .preset
+            .as_deref()
+            .map(Preset::load)
+            .transpose()?
+            .unwrap_or_default();
+        if let Some(v) = self.canvas {
+            p.canvas = v;
+        }
+        if let Some(v) = self.subject {
+            p.subject = Size::Longest(v);
+        }
+        if let Some(v) = self.fit {
+            p.subject = Size::Fit(v);
+        }
+        if let Some(v) = self.fill {
+            p.subject = Size::Percent(v);
+        }
+        if let Some(v) = self.background {
+            p.background = parse_color(&v)?;
+        }
+        if let Some(v) = self.limit {
+            p.limit_percent = v;
+        }
+        p.margin = self.margin.unwrap_or(p.margin);
+        p.horizontal = self.horizontal.unwrap_or(p.horizontal);
+        p.vertical = self.vertical.unwrap_or(p.vertical);
+        p.format = self.format.unwrap_or(p.format);
+        p.quality = self.quality.unwrap_or(p.quality);
+        p.upscale = self.upscale.unwrap_or(p.upscale);
+        p.bounds()?;
+        Ok(p)
+    }
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    match cli.action {
+        #[cfg(feature = "desktop")]
+        None => ui::open(Vec::new(), None)?,
+        #[cfg(not(feature = "desktop"))]
+        None => {
+            use clap::CommandFactory;
+            Cli::command().print_help()?;
+        }
+        #[cfg(feature = "desktop")]
+        Some(Action::Gui {
+            model,
+            paths,
+            smoke_test,
+        }) => ui::launch(paths, model, smoke_test)?,
+        Some(Action::Fetch { source, sha256 }) => {
+            let model = hub::fetch(&source, sha256.as_deref(), &mut |msg| eprintln!("{msg}"))?;
+            println!("{}", model.display());
+        }
+        Some(Action::Preset { settings, output }) => {
+            let preset = settings.resolve()?;
+            batch::write_new(&output, |w| {
+                serde_json::to_writer_pretty(&mut *w, &preset)?;
+                writeln!(w)?;
+                Ok(())
+            })?;
+        }
+        Some(Action::Audit { paths, settings }) => {
+            let p = settings.resolve()?;
+            let mut errors = 0;
+            for path in batch::discover(&paths)? {
+                let row = match Inspection::read(&path, p.background) {
+                    Ok((inspection, _)) => {
+                        serde_json::json!({"path":path,"inspection":inspection,"audit":inspection.compare(&p)?})
+                    }
+                    Err(e) => {
+                        errors += 1;
+                        serde_json::json!({"path":path,"error":e.to_string()})
+                    }
+                };
+                println!("{row}");
+            }
+            ensure!(errors == 0, "{errors} images could not be checked");
+        }
+        Some(Action::Run {
+            settings,
+            inference,
+            paths,
+            output,
+            resume,
+        }) => {
+            let inputs = batch::discover(&paths)?
+                .into_iter()
+                .map(Input::local)
+                .collect();
+            let Inference {
+                model,
+                adapter,
+                device,
+                threads,
+                sha256,
+                keep_alpha,
+            } = inference;
+            let options = Options {
+                model,
+                adapter,
+                device,
+                threads,
+                sha256,
+                keep_alpha,
+            };
+            let job = Job {
+                inputs,
+                output,
+                preset: settings.resolve()?,
+                options,
+                resume,
+            };
+            let result = job
+                .run(&Controls::default(), |event| match event {
+                    Progress::Message(text) => eprintln!("{text}"),
+                    Progress::Item(item) => {
+                        if let Some(err) = &item.error {
+                            eprintln!("  Error: {err}");
+                        }
+                        if let Some(g) = &item.geometry {
+                            for warning in &g.warnings {
+                                eprintln!("  {warning}");
+                            }
+                        }
+                    }
+                })
+                .context("Processing images")?;
+            println!(
+                "{} ready ({} resumed) · {} warnings · {} failed",
+                result.saved, result.skipped, result.warned, result.failed
+            );
+            ensure!(
+                result.failed == 0,
+                "See report.jsonl for the affected files."
+            );
+        }
+    }
+    Ok(())
+}

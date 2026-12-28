@@ -1,0 +1,8 @@
+query LuxorMedia($product: ID!, $after: String!) {
+  product(id: $product) {
+    media(first: 100, after: $after) {
+      nodes { ... on MediaImage { id updatedAt image { url } } }
+      pageInfo { hasNextPage endCursor }
+    }
+  }
+}

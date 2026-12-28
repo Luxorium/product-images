@@ -1,0 +1,15 @@
+query LuxorPublished($after: String) {
+  products(first: 15, after: $after, sortKey: ID) {
+    nodes {
+      id
+      title
+      handle
+      updatedAt
+      media(first: 10) {
+        nodes { ... on MediaImage { id image { url } } }
+        pageInfo { hasNextPage endCursor }
+      }
+    }
+    pageInfo { hasNextPage endCursor }
+  }
+}
